@@ -186,6 +186,16 @@ static bool is_sync_rsp(const buffer_t *b, uint16_t pkt_cmd)
     return b->sync_pending && (uint8_t)pkt_cmd == (uint8_t)(b->sync_cmd + 1);
 }
 
+static bool is_ows_sensor_info(const host_pkt_t *p)
+{
+    return p->cmd == HOST_OWS_RSP && p->len >= 1 && p->payload[0] == 0x24;
+}
+
+static bool is_buffered_event(const host_pkt_t *p)
+{
+    return p->cmd == HOST_ALARM || is_ows_sensor_info(p);
+}
+
 void buffer_from_gateway(buffer_t *b, const uint8_t *data, size_t len, uint32_t now_ms)
 {
     sync_state(b, now_ms);
@@ -204,16 +214,18 @@ void buffer_from_gateway(buffer_t *b, const uint8_t *data, size_t len, uint32_t 
                 record_gateway_mac(b, &p);
                 continue;
             }
-            if (p.cmd != HOST_ALARM) {
+            if (!is_buffered_event(&p)) {
                 continue;
             }
-            record_sensor(b, &p, now_ms);
+            if (p.cmd == HOST_ALARM) {
+                record_sensor(b, &p, now_ms);
+            }
             if (sent) {
                 continue;
             }
             uint8_t ack[16];
             enqueue(b, p.payload - 5, p.len + 7, now_ms);
-            b->uart_write(b->ctx, ack, host_build_ack(ack, HOST_ALARM, false));
+            b->uart_write(b->ctx, ack, host_build_ack(ack, p.cmd, false));
         }
         return;
     }
@@ -259,20 +271,20 @@ void buffer_from_gateway(buffer_t *b, const uint8_t *data, size_t len, uint32_t 
         if (p.to_host && p.cmd == HOST_ALARM) {
             record_sensor(b, &p, now_ms);
         }
-        if (p.to_host && p.cmd == HOST_ALARM && (!settled(b, now_ms) || b->count > 0)) {
+        if (p.to_host && is_buffered_event(&p) && (!settled(b, now_ms) || b->count > 0)) {
             if (b->relay->state == RELAY_OPEN && n < b->up_len) {
                 relay_on_uart(b->relay, b->up_pending, b->up_len - n, now_ms);
             }
             uint8_t ack[16];
             enqueue(b, p.payload - 5, n, now_ms);
-            b->uart_write(b->ctx, ack, host_build_ack(ack, HOST_ALARM, false));  // in the host's place
+            b->uart_write(b->ctx, ack, host_build_ack(ack, p.cmd, false));  // in the host's place
         } else if (b->relay->state == RELAY_OPEN) {
             relay_on_uart(b->relay, b->up_pending, b->up_len, now_ms);
-            if (b->relay->state != RELAY_OPEN && p.to_host && p.cmd == HOST_ALARM) {
+            if (b->relay->state != RELAY_OPEN && p.to_host && is_buffered_event(&p)) {
                 b->acks_to_keep = 0;
                 uint8_t ack[16];
                 enqueue(b, p.payload - 5, n, now_ms);
-                b->uart_write(b->ctx, ack, host_build_ack(ack, HOST_ALARM, false));
+                b->uart_write(b->ctx, ack, host_build_ack(ack, p.cmd, false));
             }
         }
         b->up_len = 0;
