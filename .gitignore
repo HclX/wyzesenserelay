@@ -10,6 +10,8 @@ idf/sdkconfig.old
 idf/managed_components/
 esp8266/.pio/
 esp8266/include/generated_*.h
+/in/
+/dist/
 
 # local stock-firmware backups of Wyze devices and session data: never committed
 /backups/
