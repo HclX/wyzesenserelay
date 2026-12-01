@@ -922,12 +922,13 @@ static esp_err_t cjtag_stage_post(httpd_req_t *req)
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
                                    "an image for pages 0-29, a multiple of 4 bytes (a form field image, or the body)");
     }
-    char query[160] = "", nv[8] = "", tr_s[16] = "", msg[160] = "";
+    char query[160] = "", nv[8] = "", fix_mac[8] = "", tr_s[16] = "", msg[160] = "";
     httpd_req_get_url_query_str(req, query, sizeof query);
     httpd_query_key_value(query, "nv", nv, sizeof nv);
+    httpd_query_key_value(query, "fix_mac", fix_mac, sizeof fix_mac);
     httpd_query_key_value(query, "transport", tr_s, sizeof tr_s);
     cjtag_transport_t tr = parse_transport(tr_s);
-    if (!cjtag_task_stage_begin(!strcmp(nv, "wipe"), msg, sizeof msg)) {
+    if (!cjtag_task_stage_begin(!strcmp(nv, "wipe"), !strcmp(fix_mac, "1"), msg, sizeof msg)) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, msg);
     }
     bool rx_ok = receive(req, "image", to_cjtag_stage, NULL);

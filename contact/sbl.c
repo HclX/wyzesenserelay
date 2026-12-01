@@ -18,7 +18,8 @@
 #define READ_WORDS       63   // memory read: at most 63 words a time
 #define READ_BYTES       ((size_t)READ_WORDS * 4)
 
-static bool nv_writing;  // page 30 may be written (inside sbl_write_nv only)
+static bool nv_writing;        // page 30 may be written (inside sbl_write_nv only)
+static bool ccfg_mac_writing;  // 8-byte 0x1FFCC MAC slot may be programmed (inside sbl_write_ccfg_mac only)
 
 static bool fail(sbl_t *s, const char *why)
 {
@@ -36,7 +37,10 @@ static bool writable(uint32_t addr, uint32_t len)
     if (addr + len <= SBL_APP_END) {
         return true;
     }
-    return nv_writing && addr >= SBL_NV_PAGE && addr + len <= SBL_NV_PAGE + SBL_PAGE;
+    if (nv_writing && addr >= SBL_NV_PAGE && addr + len <= SBL_NV_PAGE + SBL_PAGE) {
+        return true;
+    }
+    return ccfg_mac_writing && addr == SBL_CCFG + 0x24 && len == 8;
 }
 
 void sbl_init(sbl_t *s, const sbl_io_t *io)
@@ -82,11 +86,17 @@ static bool command(sbl_t *s, uint8_t cmd, const uint8_t *data, size_t len, uint
     if (len > MAX_DATA) {
         return false;
     }
-    if (cmd == CMD_SECTOR_ERASE || cmd == CMD_DOWNLOAD) {
+    if (cmd == CMD_SECTOR_ERASE) {
+        if (ccfg_mac_writing) {
+            return fail(s, "refused: CCFG MAC write never erases a sector");
+        }
         uint32_t addr = (uint32_t)data[0] << 24 | (uint32_t)data[1] << 16 | (uint32_t)data[2] << 8 | data[3];
-        uint32_t n = cmd == CMD_SECTOR_ERASE
-                         ? SBL_PAGE
-                         : (uint32_t)data[4] << 24 | (uint32_t)data[5] << 16 | (uint32_t)data[6] << 8 | data[7];
+        if (!writable(addr, SBL_PAGE)) {
+            return fail(s, "refused: only pages 0-29, page 30 by sbl_write_nv(), never page 31");
+        }
+    } else if (cmd == CMD_DOWNLOAD) {
+        uint32_t addr = (uint32_t)data[0] << 24 | (uint32_t)data[1] << 16 | (uint32_t)data[2] << 8 | data[3];
+        uint32_t n = (uint32_t)data[4] << 24 | (uint32_t)data[5] << 16 | (uint32_t)data[6] << 8 | data[7];
         if (!writable(addr, n)) {
             return fail(s, "refused: only pages 0-29, page 30 by sbl_write_nv(), never page 31");
         }
@@ -440,6 +450,42 @@ bool sbl_write_nv(sbl_t *s, const uint8_t *page)
     bool ok = write_area(s, SBL_NV_PAGE, page, SBL_PAGE);
     nv_writing = false;
     return ok && page31_crc(s, &after) && (before == after || fail(s, "page 31 changed!"));
+}
+
+bool sbl_write_ccfg_mac(sbl_t *s, const char mac[8])
+{
+    s->error[0] = 0;
+    for (int i = 0; i < 8; i++) {
+        uint8_t c = (uint8_t)mac[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) {
+            return fail(s, "invalid ASCII hex MAC");
+        }
+    }
+    uint8_t cur[8];
+    if (!sbl_read_memory(s, SBL_CCFG + 0x24, cur, sizeof cur)) {
+        return false;
+    }
+    for (int i = 0; i < 8; i++) {
+        if (cur[i] != 0xFF) {
+            return fail(s, "CCFG MAC slot (0x1FFCC) is not blank (all FF)");
+        }
+    }
+    uint8_t d[8];
+    be32(d, SBL_CCFG + 0x24), be32(d + 4, 8);
+    ccfg_mac_writing = true;
+    bool ok = command(s, CMD_DOWNLOAD, d, 8, 1000) && status_ok(s) &&
+              command(s, CMD_SEND_DATA, (const uint8_t *)mac, 8, 2000) && status_ok(s);
+    ccfg_mac_writing = false;
+    if (!ok) {
+        return s->error[0] ? false : fail(s, "CCFG MAC write failed");
+    }
+    uint8_t rb[8];
+    if (!sbl_read_memory(s, SBL_CCFG + 0x24, rb, sizeof rb) || memcmp(rb, mac, 8) != 0) {
+        return fail(s, "CCFG MAC readback mismatch");
+    }
+    memcpy(s->mac, mac, 8);
+    s->mac[8] = '\0';
+    return page31_crc(s, &s->stream_page31);
 }
 
 bool sbl_slots_image(uint8_t *out, const uint8_t *boot, size_t boot_len, const uint8_t *slot, size_t slot_len)

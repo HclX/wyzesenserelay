@@ -204,6 +204,7 @@ powers the sensor up with that pad released and then held low; if holding it kep
 on the identified pins (Identify first). Requires a completed and downloaded stock flash dump for that sensor MAC first.</p>
 <label>CC1310 image (.bin)</label><input type=file id=cjfile accept=".bin">
 <label class=check><input type=checkbox id=cjwipe>Wipe NV page 30 (0x1E000)</label>
+<label class=check><input type=checkbox id=cjfixmac>Write page-29 MAC to CCFG (page 31) if CCFG MAC is blank (all FF)</label>
 <button class=btn id=cjarmflash disabled>2. Stage &amp; Flash</button>
 </div>
 </div></section>
@@ -494,7 +495,7 @@ showMsg($('cjmsg'),r.ok,(await r.text()).trim());cjLastState='idle';pollCjtag()}
 $('cjarmflash').onclick=()=>{const f=$('cjfile').files[0];
 if(!f){showMsg($('cjmsg'),false,'Pick a CC1310 .bin file first.');return}
 tone(520,60,0,'sine');
-const q=cjQuery()+($('cjwipe').checked?'&nv=wipe':'');
+const q=cjQuery()+($('cjwipe').checked?'&nv=wipe':'')+($('cjfixmac').checked?'&fix_mac=1':'');
 upload('/cjtag/stage?'+q,'image',f,$('cjprog'),$('cjmsg'),$('cjarmflash'),()=>{cjLastState='armed';cjLastPage=0;pollCjtag()})};
 $('cjdlflash').onclick=()=>dlUrl('/cjtag/dump.bin','sensor_'+($('cjmac').textContent||'unknown')+'_flash.bin',131072);
 $('cjdlfcfg1').onclick=()=>dlUrl('/cjtag/fcfg1.bin','sensor_'+($('cjmac').textContent||'unknown')+'_fcfg1.bin',1024);
