@@ -9,6 +9,8 @@
 #include "driver/gpio.h"
 #include "driver/uart.h"
 #include "esp_log.h"
+#include "esp_ota_ops.h"
+#include "esp_partition.h"
 #include "esp_private/gpio.h"
 #include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
@@ -38,7 +40,9 @@ typedef struct {
 } esp_pin_ctx_t;
 
 static SemaphoreHandle_t lock;
-static uint8_t *page_bufs[CJTAG_TOTAL_PAGES];
+static const esp_partition_t *page_part;
+static bool page_part_erased;
+static uint8_t scratch_page[CJTAG_PAGE];
 static uint8_t fcfg1_buf[CJTAG_FCFG1_SIZE];
 
 static volatile task_state_t state = STATE_IDLE;
@@ -126,24 +130,36 @@ static void json_str(char *out, size_t cap, const char *s)
 
 static void free_page_bufs(void)
 {
-    for (uint32_t i = 0; i < CJTAG_TOTAL_PAGES; i++) {
-        free(page_bufs[i]);
-        page_bufs[i] = NULL;
-    }
+    page_part_erased = false;
 }
 
 static bool ensure_page_bufs(void)
 {
-    for (uint32_t i = 0; i < CJTAG_TOTAL_PAGES; i++) {
-        if (!page_bufs[i]) {
-            page_bufs[i] = malloc(CJTAG_PAGE);
-            if (!page_bufs[i]) {
-                free_page_bufs();
-                return false;
-            }
+    if (!page_part) {
+        page_part = esp_ota_get_next_update_partition(NULL);
+    }
+    if (!page_part || page_part->size < CJTAG_TOTAL_PAGES * CJTAG_PAGE) {
+        return false;
+    }
+    if (!page_part_erased) {
+        if (esp_partition_erase_range(page_part, 0, CJTAG_TOTAL_PAGES * CJTAG_PAGE) != ESP_OK) {
+            return false;
         }
+        page_part_erased = true;
     }
     return true;
+}
+
+static bool page_read(uint32_t page_idx, uint8_t *out_4k)
+{
+    return page_part && page_idx < CJTAG_TOTAL_PAGES &&
+           esp_partition_read(page_part, page_idx * CJTAG_PAGE, out_4k, CJTAG_PAGE) == ESP_OK;
+}
+
+static bool page_write(uint32_t page_idx, const uint8_t *in_4k)
+{
+    return page_part && page_idx < CJTAG_TOTAL_PAGES &&
+           esp_partition_write(page_part, page_idx * CJTAG_PAGE, in_4k, CJTAG_PAGE) == ESP_OK;
 }
 
 // Released: floating, no pull-up, so a probed sensor whose supply the station switches off is never fed through them
@@ -571,7 +587,7 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
 
     if (mode == CJTAG_MODE_FLASH && !cj->has_ccfg_mac) {
         if (!staged_fix_ccfg_mac || !ensure_page_bufs() ||
-            cjtag_fill_ccfg_mac(cj, cj->mac, page_bufs[CJTAG_CCFG_PAGE_IDX]) < 0) {
+            cjtag_fill_ccfg_mac(cj, cj->mac, scratch_page) < 0) {
             state = STATE_ERROR;
             snprintf(status_msg, sizeof status_msg,
                      staged_fix_ccfg_mac ? "Failed to write page-29 MAC %s to CCFG: %s"
@@ -614,7 +630,7 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
                 continue;
             }
             current_page = p;
-            if (!cjtag_dump_page(cj, p, page_bufs[p])) {
+            if (!cjtag_dump_page(cj, p, scratch_page) || !page_write(p, scratch_page)) {
                 slipped = true;
                 break;
             }
@@ -638,7 +654,7 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
             uint32_t page_idx = (p == staged_pages) ? CJTAG_NV_PAGE_IDX : p;
             current_page = page_idx;
             bool allow_nv = (page_idx == CJTAG_NV_PAGE_IDX);
-            if (!cjtag_flash_page(cj, page_idx, page_bufs[page_idx], allow_nv)) {
+            if (!page_read(page_idx, scratch_page) || !cjtag_flash_page(cj, page_idx, scratch_page, allow_nv)) {
                 slipped = true;
                 break;
             }
@@ -754,7 +770,7 @@ static void run_sbl_session(const sblprobe_result_t *map)
 
     // Read FCFG1 USER_ID (0x50001294) and 64-bit IEEE MAC (0x500012F0) + Page 31 (CCFG, read twice and compared)
     uint8_t id_buf[12] = {0};
-    uint8_t *p31 = page_bufs[CJTAG_CCFG_PAGE_IDX];
+    uint8_t *p31 = scratch_page;
     if (!sbl_read_memory(&sbl, 0x50001294u, id_buf, 4) || !sbl_read_memory(&sbl, 0x500012F0u, id_buf + 4, 8) ||
         !sbl_dump_page(&sbl, CJTAG_CCFG_PAGE_IDX, p31)) {
         xSemaphoreTake(lock, portMAX_DELAY);
@@ -861,7 +877,7 @@ static void run_sbl_session(const sblprobe_result_t *map)
 
     bool ok = true;
     if (mode == CJTAG_MODE_DUMP) {
-        if (!sbl_dump_fcfg1(&sbl, fcfg1_buf)) {
+        if (!page_write(CJTAG_CCFG_PAGE_IDX, scratch_page) || !sbl_dump_fcfg1(&sbl, fcfg1_buf)) {
             ok = false;
         }
         for (uint32_t p = 0; ok && p < CJTAG_TOTAL_PAGES; p++) {
@@ -872,7 +888,8 @@ static void run_sbl_session(const sblprobe_result_t *map)
                 continue;
             }
             current_page = p;
-            if (p != CJTAG_CCFG_PAGE_IDX && !sbl_dump_page(&sbl, p, page_bufs[p])) {
+            if (p != CJTAG_CCFG_PAGE_IDX &&
+                (!sbl_dump_page(&sbl, p, scratch_page) || !page_write(p, scratch_page))) {
                 ok = false;
                 break;
             }
@@ -895,7 +912,8 @@ static void run_sbl_session(const sblprobe_result_t *map)
                 break;
             }
             current_page = p;
-            if (!sbl_stream_page(&sbl, page_bufs[p], CJTAG_PAGE) || !sbl_verify_page(&sbl, p, page_bufs[p])) {
+            if (!page_read(p, scratch_page) || !sbl_stream_page(&sbl, scratch_page, CJTAG_PAGE) ||
+                !sbl_verify_page(&sbl, p, scratch_page)) {
                 ok = false;
                 break;
             }
@@ -913,8 +931,8 @@ static void run_sbl_session(const sblprobe_result_t *map)
         }
         if (ok && staged_wipe_nv) {
             current_page = CJTAG_NV_PAGE_IDX;
-            if (!sbl_write_nv(&sbl, page_bufs[CJTAG_NV_PAGE_IDX]) ||
-                !sbl_verify_page(&sbl, CJTAG_NV_PAGE_IDX, page_bufs[CJTAG_NV_PAGE_IDX])) {
+            if (!page_read(CJTAG_NV_PAGE_IDX, scratch_page) || !sbl_write_nv(&sbl, scratch_page) ||
+                !sbl_verify_page(&sbl, CJTAG_NV_PAGE_IDX, scratch_page)) {
                 ok = false;
             } else {
                 xSemaphoreTake(lock, portMAX_DELAY);
@@ -1244,8 +1262,9 @@ bool cjtag_task_stage_begin(bool wipe_nv, bool fix_ccfg_mac, char *err, size_t e
         xSemaphoreGive(lock);
         return false;
     }
+    free_page_bufs();
     if (!ensure_page_bufs()) {
-        snprintf(err, err_cap, "out of memory allocating 128 KB page buffers");
+        snprintf(err, err_cap, "unable to erase staging flash partition");
         xSemaphoreGive(lock);
         return false;
     }
@@ -1257,39 +1276,26 @@ bool cjtag_task_stage_begin(bool wipe_nv, bool fix_ccfg_mac, char *err, size_t e
     staged_pages = 0;
     staged_wipe_nv = wipe_nv;
     staged_fix_ccfg_mac = fix_ccfg_mac;
-    for (uint32_t i = 0; i < CJTAG_TOTAL_PAGES; i++) {
-        memset(page_bufs[i], 0xFF, CJTAG_PAGE);
-    }
     xSemaphoreGive(lock);
     return true;
 }
 
 bool cjtag_task_stage_feed(const uint8_t *data, size_t len)
 {
-    if (staged_bytes + len > CJTAG_APP_END) {
+    if (staged_bytes + len > CJTAG_APP_END || !page_part || !page_part_erased) {
         return false;
     }
-    size_t rem = len;
-    const uint8_t *p = data;
-    while (rem > 0) {
-        uint32_t pg = (uint32_t)(staged_bytes / CJTAG_PAGE);
-        size_t off = staged_bytes % CJTAG_PAGE;
-        size_t chunk = (rem < CJTAG_PAGE - off) ? rem : (CJTAG_PAGE - off);
-        if (!page_bufs[pg]) {
-            return false;
-        }
-        memcpy(page_bufs[pg] + off, p, chunk);
-        staged_bytes += chunk;
-        p += chunk;
-        rem -= chunk;
+    if (len > 0 && esp_partition_write(page_part, staged_bytes, data, len) != ESP_OK) {
+        return false;
     }
+    staged_bytes += len;
     return true;
 }
 
 bool cjtag_task_stage_end(bool rx_ok, cjtag_transport_t transport, char *msg, size_t msg_cap)
 {
     xSemaphoreTake(lock, portMAX_DELAY);
-    if (!rx_ok || staged_bytes == 0 || (staged_bytes % 4u) != 0 || !page_bufs[0]) {
+    if (!rx_ok || staged_bytes == 0 || (staged_bytes % 4u) != 0 || !page_read(0, scratch_page)) {
         staged_bytes = 0;
         staged_pages = 0;
         free_page_bufs();
@@ -1298,7 +1304,7 @@ bool cjtag_task_stage_end(bool rx_ok, cjtag_transport_t transport, char *msg, si
         return false;
     }
     // Verify Cortex-M3 vector table at start of page 0
-    const uint8_t *p0 = page_bufs[0];
+    const uint8_t *p0 = scratch_page;
     uint32_t sp = le32(p0);
     uint32_t reset = le32(p0 + 4);
     if (!(sp > 0x20000000u && sp <= 0x20005000u && (reset & 1u) != 0 && reset < CJTAG_APP_END)) {
@@ -1390,8 +1396,11 @@ bool cjtag_task_arm(cjtag_mode_t new_mode, cjtag_transport_t transport, char *ms
         return false;
     }
 
+    if (new_mode == CJTAG_MODE_DUMP) {
+        free_page_bufs();
+    }
     if (!ensure_page_bufs()) {
-        snprintf(msg, msg_cap, "out of memory allocating 128 KB page buffers");
+        snprintf(msg, msg_cap, "unable to prepare staging flash partition");
         xSemaphoreGive(lock);
         return false;
     }
@@ -1440,10 +1449,7 @@ bool cjtag_task_get_dump_page(uint32_t page_idx, uint8_t *out_4k)
         return false;
     }
     xSemaphoreTake(lock, portMAX_DELAY);
-    bool ok = dump_ready && page_bufs[page_idx] != NULL;
-    if (ok) {
-        memcpy(out_4k, page_bufs[page_idx], CJTAG_PAGE);
-    }
+    bool ok = dump_ready && page_read(page_idx, out_4k);
     xSemaphoreGive(lock);
     return ok;
 }

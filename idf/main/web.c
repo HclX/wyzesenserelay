@@ -989,6 +989,79 @@ static esp_err_t cjtag_fcfg1_get(httpd_req_t *req)
     return err;
 }
 
+static void write_tar_header(uint8_t *hdr, const char *name, uint32_t size)
+{
+    memset(hdr, 0, 512);
+    snprintf((char *)hdr, 100, "%s", name);
+    memcpy(hdr + 100, "0000644\0", 8);
+    memcpy(hdr + 108, "0000000\0", 8);
+    memcpy(hdr + 116, "0000000\0", 8);
+    snprintf((char *)hdr + 124, 12, "%011lo", (unsigned long)size);
+    memcpy(hdr + 136, "00000000000\0", 12);
+    memset(hdr + 148, ' ', 8);
+    hdr[156] = '0';
+    memcpy(hdr + 257, "ustar", 6);
+    memcpy(hdr + 263, "00", 2);
+    unsigned sum = 0;
+    for (int i = 0; i < 512; i++) {
+        sum += hdr[i];
+    }
+    snprintf((char *)hdr + 148, 7, "%06o", sum);
+    hdr[154] = '\0';
+    hdr[155] = ' ';
+}
+
+static esp_err_t cjtag_dump_tar_get(httpd_req_t *req)
+{
+    if (!require_auth(req) || refused_station_disabled(req)) {
+        return ESP_OK;
+    }
+    uint8_t *page = malloc(CJTAG_PAGE);
+    if (!page) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+    }
+    uint8_t fcfg1[CJTAG_FCFG1_SIZE];
+    if (!cjtag_task_get_dump_page(0, page) || !cjtag_task_get_fcfg1(fcfg1)) {
+        free(page);
+        return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "no completed station dump available");
+    }
+    const char *mac = cjtag_task_mac();
+    char disp[80], fname[64];
+    snprintf(disp, sizeof disp, "attachment; filename=\"sensor_%s_dump.tar\"", mac);
+    httpd_resp_set_type(req, "application/x-tar");
+    httpd_resp_set_hdr(req, "Content-Disposition", disp);
+
+    uint8_t hdr[512];
+    snprintf(fname, sizeof fname, "sensor_%s_flash.bin", mac);
+    write_tar_header(hdr, fname, CJTAG_TOTAL_PAGES * CJTAG_PAGE);
+    if (httpd_resp_send_chunk(req, (const char *)hdr, sizeof hdr) != ESP_OK) {
+        free(page);
+        return ESP_FAIL;
+    }
+    for (uint32_t p = 0; p < CJTAG_TOTAL_PAGES; p++) {
+        if (!cjtag_task_get_dump_page(p, page) ||
+            httpd_resp_send_chunk(req, (const char *)page, CJTAG_PAGE) != ESP_OK) {
+            free(page);
+            return ESP_FAIL;
+        }
+    }
+    free(page);
+
+    snprintf(fname, sizeof fname, "sensor_%s_fcfg1.bin", mac);
+    write_tar_header(hdr, fname, CJTAG_FCFG1_SIZE);
+    if (httpd_resp_send_chunk(req, (const char *)hdr, sizeof hdr) != ESP_OK ||
+        httpd_resp_send_chunk(req, (const char *)fcfg1, sizeof fcfg1) != ESP_OK) {
+        return ESP_FAIL;
+    }
+    memset(hdr, 0, sizeof hdr);
+    if (httpd_resp_send_chunk(req, (const char *)hdr, sizeof hdr) != ESP_OK ||
+        httpd_resp_send_chunk(req, (const char *)hdr, sizeof hdr) != ESP_OK) {
+        return ESP_FAIL;
+    }
+    cjtag_task_note_dump_downloaded();
+    return httpd_resp_send_chunk(req, NULL, 0);
+}
+
 static bool to_ota(void *ctx, const uint8_t *data, size_t len)
 {
     return esp_ota_write(*(esp_ota_handle_t *)ctx, data, len) == ESP_OK;
@@ -1053,6 +1126,7 @@ void web_start(void)
         {.uri = "/cjtag/stage", .method = HTTP_POST, .handler = cjtag_stage_post},
         {.uri = "/cjtag/dump.bin", .method = HTTP_GET, .handler = cjtag_dump_get},
         {.uri = "/cjtag/fcfg1.bin", .method = HTTP_GET, .handler = cjtag_fcfg1_get},
+        {.uri = "/cjtag/dump.tar", .method = HTTP_GET, .handler = cjtag_dump_tar_get},
         {.uri = "/wires", .method = HTTP_POST, .handler = wires_post},
     };
     for (size_t i = 0; i < sizeof uris / sizeof uris[0]; i++) {
