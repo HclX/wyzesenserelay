@@ -88,6 +88,7 @@ static sblprobe_result_t saved_sbl_map;
 static size_t staged_bytes;
 static uint32_t staged_pages;
 static bool staged_wipe_nv;
+static bool staged_fix_ccfg_mac;
 
 static uint32_t pages_done_mask;
 static uint32_t pages_done_count;
@@ -558,15 +559,6 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
     active_bl_config = cj->bl_config;
     active_ieee_mac = cj->ieee_mac;
 
-    if (mode == CJTAG_MODE_FLASH && !cj->has_ccfg_mac) {
-        state = STATE_ERROR;
-        snprintf(status_msg, sizeof status_msg, "Refused: sensor %s has no factory MAC in CCFG (page 31)", cj->mac);
-        xSemaphoreGive(lock);
-        cjtag_release_and_reset(cj);
-        release_cjtag_pins(pin_a, pin_b);
-        return;
-    }
-
     if (mode == CJTAG_MODE_FLASH && strcmp(backed_up_mac, cj->mac) != 0) {
         state = STATE_ERROR;
         snprintf(status_msg, sizeof status_msg,
@@ -575,6 +567,22 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
         cjtag_release_and_reset(cj);
         release_cjtag_pins(pin_a, pin_b);
         return;
+    }
+
+    if (mode == CJTAG_MODE_FLASH && !cj->has_ccfg_mac) {
+        if (!staged_fix_ccfg_mac || !ensure_page_bufs() ||
+            cjtag_fill_ccfg_mac(cj, cj->mac, page_bufs[CJTAG_CCFG_PAGE_IDX]) < 0) {
+            state = STATE_ERROR;
+            snprintf(status_msg, sizeof status_msg,
+                     staged_fix_ccfg_mac ? "Failed to write page-29 MAC %s to CCFG: %s"
+                                         : "Refused: sensor %s has no factory MAC in CCFG (page 31)",
+                     cj->mac, cj->error);
+            xSemaphoreGive(lock);
+            cjtag_release_and_reset(cj);
+            release_cjtag_pins(pin_a, pin_b);
+            return;
+        }
+        ESP_LOGI(TAG, "Wrote page-29 MAC %s to CCFG (0x1FFCC)", cj->mac);
     }
 
     if (!ensure_page_bufs()) {
@@ -766,6 +774,14 @@ static void run_sbl_session(const sblprobe_result_t *map)
     uint32_t bl_config = le32(ccfg + 0x30);
     const uint8_t *ccfg_mac = ccfg + 0x24;
     bool has_ccfg_mac = false;
+    bool has_p29_mac = false;
+    bool ccfg_mac_blank = true;
+    for (int i = 0; i < 8; i++) {
+        if (ccfg_mac[i] != 0xFF) {
+            ccfg_mac_blank = false;
+            break;
+        }
+    }
     char found_mac[9] = {0};
     if (is_ascii_hex_mac(ccfg_mac)) {
         memcpy(found_mac, ccfg_mac, 8);
@@ -776,6 +792,7 @@ static void run_sbl_session(const sblprobe_result_t *map)
         if (sbl_read_memory(&sbl, 0x0001D000u, p29_mac, sizeof p29_mac) && is_ascii_hex_mac(p29_mac)) {
             memcpy(found_mac, p29_mac, 8);
             found_mac[8] = '\0';
+            has_p29_mac = true;
         } else {
             snprintf(found_mac, sizeof found_mac, "%08X", (unsigned)mac_lo);
         }
@@ -809,15 +826,6 @@ static void run_sbl_session(const sblprobe_result_t *map)
     active_bl_config = bl_config;
     active_ieee_mac = ieee_mac;
 
-    if (mode == CJTAG_MODE_FLASH && !has_ccfg_mac) {
-        task_busy = false;
-        state = STATE_ERROR;
-        snprintf(status_msg, sizeof status_msg, "Refused: sensor %s has no factory MAC in CCFG (page 31)", found_mac);
-        xSemaphoreGive(lock);
-        release_sbl_pins(true);
-        return;
-    }
-
     if (mode == CJTAG_MODE_FLASH && strcmp(backed_up_mac, found_mac) != 0) {
         task_busy = false;
         state = STATE_ERROR;
@@ -826,6 +834,21 @@ static void run_sbl_session(const sblprobe_result_t *map)
         xSemaphoreGive(lock);
         release_sbl_pins(true);
         return;
+    }
+
+    if (mode == CJTAG_MODE_FLASH && !has_ccfg_mac) {
+        if (!staged_fix_ccfg_mac || !has_p29_mac || !ccfg_mac_blank || !sbl_write_ccfg_mac(&sbl, found_mac)) {
+            task_busy = false;
+            state = STATE_ERROR;
+            snprintf(status_msg, sizeof status_msg,
+                     staged_fix_ccfg_mac ? "Failed to write page-29 MAC %s to CCFG: %s"
+                                         : "Refused: sensor %s has no factory MAC in CCFG (page 31)",
+                     found_mac, sbl.error);
+            xSemaphoreGive(lock);
+            release_sbl_pins(true);
+            return;
+        }
+        ESP_LOGI(TAG, "Wrote page-29 MAC %s to CCFG (0x1FFCC)", found_mac);
     }
 
     state = STATE_RUNNING;
@@ -1205,7 +1228,7 @@ void cjtag_task_start(void)
     xTaskCreate(task, "cjtag", 8192, NULL, 6, NULL);
 }
 
-bool cjtag_task_stage_begin(bool wipe_nv, char *err, size_t err_cap)
+bool cjtag_task_stage_begin(bool wipe_nv, bool fix_ccfg_mac, char *err, size_t err_cap)
 {
     if (!lock) {
         lock = xSemaphoreCreateMutex();
@@ -1233,6 +1256,7 @@ bool cjtag_task_stage_begin(bool wipe_nv, char *err, size_t err_cap)
     staged_bytes = 0;
     staged_pages = 0;
     staged_wipe_nv = wipe_nv;
+    staged_fix_ccfg_mac = fix_ccfg_mac;
     for (uint32_t i = 0; i < CJTAG_TOTAL_PAGES; i++) {
         memset(page_bufs[i], 0xFF, CJTAG_PAGE);
     }

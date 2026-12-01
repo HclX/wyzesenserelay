@@ -27,7 +27,7 @@ typedef enum {
 void cjtag_task_start(void);
 
 // Stage a CC1310 image (up to 120 KB, pages 0-29) into the 4 KB page buffers for station flashing.
-bool cjtag_task_stage_begin(bool wipe_nv, char *err, size_t err_cap);
+bool cjtag_task_stage_begin(bool wipe_nv, bool fix_ccfg_mac, char *err, size_t err_cap);
 bool cjtag_task_stage_feed(const uint8_t *data, size_t len);
 bool cjtag_task_stage_end(bool rx_ok, cjtag_transport_t transport, char *msg, size_t msg_cap);
 
