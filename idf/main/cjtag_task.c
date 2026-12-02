@@ -618,6 +618,7 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
     ESP_LOGI(TAG, "%s", status_msg);
 
     bool slipped = false;
+    char nv_diag[64] = "";
     if (mode == CJTAG_MODE_DUMP) {
         if (!cjtag_dump_fcfg1(cj, fcfg1_buf)) {
             slipped = true;
@@ -630,7 +631,14 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
                 continue;
             }
             current_page = p;
-            if (!cjtag_dump_page(cj, p, scratch_page) || !page_write(p, scratch_page)) {
+            bool ok = cjtag_dump_page(cj, p, scratch_page);
+            if (!ok && p == CJTAG_NV_PAGE_IDX && strncmp(cj->error, "page read mismatch", 18) == 0) {
+                const char *detail = strchr(cj->error, '(');
+                snprintf(nv_diag, sizeof nv_diag, " [NV p30 unstable %s]", detail ? detail : "mismatch");
+                ESP_LOGW(TAG, "Page 30 NV mismatch on %s: %s (keeping pass 1)", active_mac, cj->error);
+                ok = true;
+            }
+            if (!ok || !page_write(p, scratch_page)) {
                 slipped = true;
                 break;
             }
@@ -694,8 +702,8 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
     if (mode == CJTAG_MODE_DUMP) {
         dump_ready = true;
         fcfg1_ready = true;
-        snprintf(status_msg, sizeof status_msg,
-                 "Dump complete for %s (128 KB flash + 1 KB FCFG1 verified). Lift probes!", active_mac);
+        snprintf(status_msg, sizeof status_msg, "Dump complete for %s (128 KB + 1 KB%s). Lift probes!", active_mac,
+                 nv_diag[0] ? nv_diag : " verified");
     } else {
         staged_bytes = 0;
         staged_pages = 0;

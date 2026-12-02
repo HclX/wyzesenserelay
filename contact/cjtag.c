@@ -94,7 +94,8 @@ static bool page_crc(cjtag_t *c, uint32_t addr, uint32_t *out)
 }
 
 // Flash at addr equals want (len bytes, a multiple of 4)?
-static bool flash_equals(cjtag_t *c, uint32_t addr, const uint8_t *want, size_t len, bool *equal)
+static bool flash_equals_diag(cjtag_t *c, uint32_t addr, const uint8_t *want, size_t len, bool *equal,
+                              size_t *diff_off, uint8_t *p1_byte, uint8_t *p2_byte)
 {
     uint8_t b[CHUNK];
     *equal = true;
@@ -104,11 +105,30 @@ static bool flash_equals(cjtag_t *c, uint32_t addr, const uint8_t *want, size_t 
             return false;
         }
         if (memcmp(b, want + off, n) != 0) {
+            for (size_t i = 0; i < n; i++) {
+                if (b[i] != want[off + i]) {
+                    if (diff_off) {
+                        *diff_off = off + i;
+                    }
+                    if (p1_byte) {
+                        *p1_byte = want[off + i];
+                    }
+                    if (p2_byte) {
+                        *p2_byte = b[i];
+                    }
+                    break;
+                }
+            }
             *equal = false;
             return true;
         }
     }
     return true;
+}
+
+static bool flash_equals(cjtag_t *c, uint32_t addr, const uint8_t *want, size_t len, bool *equal)
+{
+    return flash_equals_diag(c, addr, want, len, equal, NULL, NULL, NULL);
 }
 
 void cjtag_init(cjtag_t *c, const cjtag_io_t *io)
@@ -827,11 +847,17 @@ bool cjtag_dump_page(cjtag_t *c, uint32_t page_idx, uint8_t *out_4k)
     }
     uint32_t addr = page_idx * CJTAG_PAGE;
     bool equal = false;
-    if (!cjtag_mem_read_block(c, addr, out_4k, CJTAG_PAGE) || !flash_equals(c, addr, out_4k, CJTAG_PAGE, &equal)) {
+    size_t diff_off = 0;
+    uint8_t p1 = 0, p2 = 0;
+    if (!cjtag_mem_read_block(c, addr, out_4k, CJTAG_PAGE) ||
+        !flash_equals_diag(c, addr, out_4k, CJTAG_PAGE, &equal, &diff_off, &p1, &p2)) {
         return false;
     }
     if (!equal) {
-        return fail(c, "page read mismatch between pass 1 and pass 2 (probe glitch)");
+        char msg[128];
+        snprintf(msg, sizeof msg, "page read mismatch between pass 1 and pass 2 (off 0x%03X: %02X vs %02X)",
+                 (unsigned)diff_off, p1, p2);
+        return fail(c, msg);
     }
     return true;
 }
