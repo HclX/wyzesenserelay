@@ -559,10 +559,11 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
     active_bl_config = cj->bl_config;
     active_ieee_mac = cj->ieee_mac;
 
-    if (mode == CJTAG_MODE_FLASH && strcmp(backed_up_mac, cj->mac) != 0) {
+    if ((mode == CJTAG_MODE_FLASH || mode == CJTAG_MODE_ENABLE_SBL) && strcmp(backed_up_mac, cj->mac) != 0) {
         state = STATE_ERROR;
         snprintf(status_msg, sizeof status_msg,
-                 "Refused: dump & download %s's stock flash first before flashing (CLAUDE.md backup rule)", cj->mac);
+                 "Refused: dump & download %s's stock flash first before %s (CLAUDE.md backup rule)", cj->mac,
+                 mode == CJTAG_MODE_ENABLE_SBL ? "modifying page 31" : "flashing");
         xSemaphoreGive(lock);
         cjtag_release_and_reset(cj);
         release_cjtag_pins(pin_a, pin_b);
@@ -597,11 +598,15 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
     state = STATE_RUNNING;
     task_busy = true;
     snprintf(status_msg, sizeof status_msg, "Locked %s (TCKC=GPIO%d, TMSC=GPIO%d) — %s…", active_mac, active_tck,
-             active_tms, mode == CJTAG_MODE_DUMP ? "dumping" : "flashing");
+             active_tms,
+             mode == CJTAG_MODE_DUMP         ? "dumping"
+             : mode == CJTAG_MODE_ENABLE_SBL ? "enabling SBL (BL_CONFIG -> 0xC5FE01C5)"
+                                             : "flashing");
     xSemaphoreGive(lock);
     ESP_LOGI(TAG, "%s", status_msg);
 
     bool slipped = false;
+    int bl_res = 0;
     if (mode == CJTAG_MODE_DUMP) {
         if (!cjtag_dump_fcfg1(cj, fcfg1_buf)) {
             slipped = true;
@@ -651,6 +656,15 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
             ESP_LOGI(TAG, "%s", status_msg);
             vTaskDelay(1);
         }
+    } else if (mode == CJTAG_MODE_ENABLE_SBL) {
+        current_page = CJTAG_CCFG_PAGE_IDX;
+        bl_res = cjtag_set_backdoor_any(cj, 1, false, page_bufs[CJTAG_CCFG_PAGE_IDX]);
+        if (bl_res >= 0) {
+            xSemaphoreTake(lock, portMAX_DELAY);
+            active_bl_config = cj->bl_config;
+            pages_done_count = 1;
+            xSemaphoreGive(lock);
+        }
     }
 
     cjtag_release_and_reset(cj);
@@ -675,7 +689,19 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
         return;
     }
 
-    if (mode == CJTAG_MODE_DUMP) {
+    if (mode == CJTAG_MODE_ENABLE_SBL) {
+        if (bl_res < 0) {
+            state = STATE_ERROR;
+            snprintf(status_msg, sizeof status_msg, "Enable SBL failed for %s: %s", active_mac, cj->error);
+            xSemaphoreGive(lock);
+            ESP_LOGE(TAG, "%s", status_msg);
+            return;
+        }
+        snprintf(status_msg, sizeof status_msg,
+                 bl_res == 0 ? "SBL already enabled on %s (BL_CONFIG 0x%08" PRIX32 ", DIO1 low). Lift probes!"
+                             : "SBL enabled on %s (BL_CONFIG 0x%08" PRIX32 ", DIO1 low, page 31 verified). Lift probes!",
+                 active_mac, active_bl_config);
+    } else if (mode == CJTAG_MODE_DUMP) {
         dump_ready = true;
         fcfg1_ready = true;
         snprintf(status_msg, sizeof status_msg,
@@ -1396,6 +1422,12 @@ bool cjtag_task_arm(cjtag_mode_t new_mode, cjtag_transport_t transport, char *ms
         return false;
     }
 
+    if (new_mode == CJTAG_MODE_ENABLE_SBL && id_transport != 1) {
+        snprintf(msg, msg_cap, "Enable SBL requires cJTAG (M/C): Identify with cJTAG first");
+        xSemaphoreGive(lock);
+        return false;
+    }
+
     if (new_mode == CJTAG_MODE_FLASH && staged_pages == 0) {
         snprintf(msg, msg_cap, "upload/stage a CC1310 .bin image first");
         xSemaphoreGive(lock);
@@ -1423,6 +1455,10 @@ bool cjtag_task_arm(cjtag_mode_t new_mode, cjtag_transport_t transport, char *ms
         staged_pages = 0;
         total_pages_target = CJTAG_TOTAL_PAGES;
         snprintf(status_msg, sizeof status_msg, "Armed Station Dump [%s] — connect sensor!", tr_label);
+    } else if (new_mode == CJTAG_MODE_ENABLE_SBL) {
+        total_pages_target = 1;
+        snprintf(status_msg, sizeof status_msg,
+                 "Armed Enable SBL (BL_CONFIG -> 0xC5FE01C5, DIO1 low) [%s] — hold M/C probes steadily!", tr_label);
     } else {
         total_pages_target = staged_pages + (staged_wipe_nv ? 1u : 0u);
         snprintf(status_msg, sizeof status_msg, "Armed Station Flash [%s] (%" PRIu32 " pages) — connect sensor!",
@@ -1484,7 +1520,7 @@ const char *cjtag_task_mac(void)
 size_t cjtag_task_json(char *out, size_t cap)
 {
     static const char *state_names[] = {"idle", "armed", "running", "slipped", "done", "error"};
-    static const char *mode_names[] = {"none", "dump", "flash", "identify"};
+    static const char *mode_names[] = {"none", "dump", "flash", "identify", "enable_sbl"};
     static const char *tr_names[] = {"cjtag", "sbl", "auto", "sbl2", "ws"};
     static const char *act_tr_names[] = {"none", "cjtag", "sbl"};
 

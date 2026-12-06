@@ -13,7 +13,8 @@ typedef enum {
     CJTAG_MODE_NONE = 0,
     CJTAG_MODE_DUMP = 1,
     CJTAG_MODE_FLASH = 2,
-    CJTAG_MODE_IDENTIFY = 3,  // find and confirm the pins only; dump and flash then use what it found (#81)
+    CJTAG_MODE_IDENTIFY = 3,    // find and confirm the pins only; dump and flash then use what it found (#81)
+    CJTAG_MODE_ENABLE_SBL = 4,  // cJTAG only: rewrite page 31 BL_CONFIG to 0xC5FE01C5 (SBL on, DIO1 active low)
 } cjtag_mode_t;
 
 typedef enum {

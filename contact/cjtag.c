@@ -1146,14 +1146,14 @@ int cjtag_fill_ccfg_mac(cjtag_t *c, const char *mac, uint8_t *buf_4k)
     return 1;
 }
 
-int cjtag_set_backdoor(cjtag_t *c, uint8_t pin, uint8_t *buf_4k)
+int cjtag_set_backdoor_any(cjtag_t *c, uint8_t pin, bool require_ccfg_mac, uint8_t *buf_4k)
 {
     const uint32_t ccfg_off = CJTAG_CCFG_ADDR - CJTAG_CCFG_PAGE_IDX * CJTAG_PAGE;
     if (pin > CJTAG_MAX_BL_PIN) {
         fail(c, "backdoor pin out of range (DIO0-14 on the 5x5 package)");
         return -1;
     }
-    if (!c->has_ccfg_mac) {
+    if (require_ccfg_mac && !c->has_ccfg_mac) {
         fail(c, "no factory MAC in its CCFG: not touching page 31");
         return -1;
     }
@@ -1195,6 +1195,11 @@ int cjtag_set_backdoor(cjtag_t *c, uint8_t pin, uint8_t *buf_4k)
     c->bl_config = want;
     c->page31_crc = ~crc32_update(0xFFFFFFFFu, buf_4k, CJTAG_PAGE);
     return 1;
+}
+
+int cjtag_set_backdoor(cjtag_t *c, uint8_t pin, uint8_t *buf_4k)
+{
+    return cjtag_set_backdoor_any(c, pin, true, buf_4k);
 }
 
 void cjtag_release_and_reset(cjtag_t *c)

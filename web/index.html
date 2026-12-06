@@ -188,6 +188,7 @@ tr:last-child td{border-bottom:0}
 <div class=btns style="margin-top:14px">
 <button class=btn id=cjarmid>1. Identify (hands-free)</button>
 <button class=btn id=cjarmdump disabled>2. Dump</button>
+<button class="btn ghost" id=cjarmbl disabled>Enable SBL (DIO1)</button>
 <button class="btn ghost" id=cjdisarm>Disarm</button>
 </div>
 </div>
@@ -451,12 +452,13 @@ const r=await fetch('/api/cjtag',{cache:'no-store'});if(!r.ok)return;const c=awa
 if(!cjPinsFilled){cjPinsFilled=true;if(c.transport)$('cjtrans').value=c.transport}
 const tr=c.active_transport&&c.active_transport!='none'?c.active_transport:(c.transport||'cjtag');
 const labels={idle:'Disarmed',armed:c.mode=='identify'?'Identifying — connect sensor':'Armed ('+c.mode+') — connect sensor',
-running:c.mode=='dump'?'Dumping…':'Flashing…',slipped:'Paused (probe slip) — reconnect sensor',
+running:c.mode=='dump'?'Dumping…':c.mode=='enable_sbl'?'Enabling SBL…':'Flashing…',slipped:'Paused (probe slip) — reconnect sensor',
 done:c.mode=='identify'?'Identified':'Complete!',error:'Error'};
 setText($('cjident'),!c.identified?'– (Identify first)':withWire(c.id_transport=='cjtag'?
 ('cJTAG: TCKC (C) = GPIO'+c.id_tck+' · TMSC (M) = GPIO'+c.id_tms):
 ('SBL: the sensor’s RX = GPIO'+c.sbl_map.r_gpio+' · its TX = GPIO'+c.sbl_map.t_gpio+' · backdoor = GPIO'+c.sbl_map.backdoor_gpio)));
 $('cjarmdump').disabled=$('cjarmflash').disabled=!c.identified;
+$('cjarmbl').disabled=!(c.identified&&c.id_transport=='cjtag');
 setText($('cjstate'),labels[c.state]||c.state);
 const pct=c.total_pages?Math.round(100*c.pages_done/c.total_pages):0;
 $('cjbar').style.width=pct+'%';
@@ -489,6 +491,11 @@ if(t.classList.contains('wcol'))saveWires(t.dataset.k,t.value);
 if(t.classList.contains('wsel')){if(t.value===''){t.style.cssText='';const i=t.nextElementSibling;i.hidden=false;i.focus()}else saveWires(t.dataset.k,t.value)}});
 $('cjarmdump').onclick=async()=>{tone(520,60,0,'sine');
 const r=await fetch('/cjtag/arm?mode=dump&'+cjQuery(),{method:'POST'});const t=(await r.text()).trim();
+showMsg($('cjmsg'),r.ok,withWire(t));cjLastState='armed';cjLastPage=0;pollCjtag()};
+$('cjarmbl').onclick=async()=>{
+if(!confirm('Rewrite page 31 BL_CONFIG to 0xC5FE01C5 (ROM SBL enabled, DIO1 active low)?\n\nRequires a fresh Dump of this unit first and steady power/probes.'))return;
+tone(520,60,0,'sine');
+const r=await fetch('/cjtag/arm?mode=enable_sbl&'+cjQuery(),{method:'POST'});const t=(await r.text()).trim();
 showMsg($('cjmsg'),r.ok,withWire(t));cjLastState='armed';cjLastPage=0;pollCjtag()};
 $('cjdisarm').onclick=async()=>{const r=await fetch('/cjtag/arm?mode=none',{method:'POST'});
 showMsg($('cjmsg'),r.ok,(await r.text()).trim());cjLastState='idle';pollCjtag()};
