@@ -63,6 +63,7 @@ static const int cfg_sbl_pins[SBLPROBE_PADS] = {
     OWS_PIN_STATION_SBL_3,
 };
 static const int cfg_power_pin = OWS_PIN_STATION_POWER;
+static volatile bool power_detected;
 static bool sbl_uart_installed;
 static bool sbl_uart_is_open;
 static int sbl_active_rx_pad = -1;
@@ -300,6 +301,28 @@ static bool sbl_pin_touching(void *ctx, int pad)
 static void release_sbl_pins(bool power_off);
 static void sbl_power(void *ctx, bool on);
 
+// Detect whether a sensor board's VCC decoupling capacitance (~10-22 uF) is wired to cfg_power_pin
+// (GPIO27 on ESP32, GPIO7 on ESP32-S3) rather than left floating / wired to constant 3V3.
+// Must only be called while the sensor is unpowered (sbl_powered == false).
+static bool probe_power_pin(void)
+{
+    if (cfg_power_pin < 0 || sbl_powered) {
+        return true;
+    }
+    gpio_num_t pin = (gpio_num_t)cfg_power_pin;
+    gpio_set_direction(pin, GPIO_MODE_OUTPUT);
+    gpio_set_level(pin, 0);
+    esp_rom_delay_us(200);
+    gpio_set_direction(pin, GPIO_MODE_INPUT);
+    gpio_set_pull_mode(pin, GPIO_PULLUP_ONLY);
+    esp_rom_delay_us(50);
+    bool high = gpio_get_level(pin) != 0;
+    gpio_set_pull_mode(pin, GPIO_FLOATING);
+    gpio_set_direction(pin, GPIO_MODE_OUTPUT);
+    gpio_set_level(pin, 0);
+    return !high;
+}
+
 // Whether to try the two hand-held probes now (see TOUCH_POLL_MS): waits (one poll) otherwise. The sensor unpowered.
 static bool touch_gate(const sblprobe_io_t *io)
 {
@@ -310,6 +333,7 @@ static bool touch_gate(const sblprobe_io_t *io)
         // before a switch to the station, bench 2026-11-07) reads high on every pad, as if no probe touched it
         sbl_power(NULL, false);
     }
+    power_detected = probe_power_pin();
     bool on = sblprobe_touched(io, 2);
     if (need_lift) {
         touch_streak = on ? 0 : touch_streak + 1;
@@ -575,10 +599,11 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
     active_bl_config = cj->bl_config;
     active_ieee_mac = cj->ieee_mac;
 
-    if (mode == CJTAG_MODE_FLASH && strcmp(backed_up_mac, cj->mac) != 0) {
+    if ((mode == CJTAG_MODE_FLASH || mode == CJTAG_MODE_ENABLE_SBL) && strcmp(backed_up_mac, cj->mac) != 0) {
         state = STATE_ERROR;
         snprintf(status_msg, sizeof status_msg,
-                 "Refused: dump & download %s's stock flash first before flashing (CLAUDE.md backup rule)", cj->mac);
+                 "Refused: dump & download %s's stock flash first before %s (CLAUDE.md backup rule)", cj->mac,
+                 mode == CJTAG_MODE_ENABLE_SBL ? "modifying page 31" : "flashing");
         xSemaphoreGive(lock);
         cjtag_release_and_reset(cj);
         release_cjtag_pins(pin_a, pin_b);
@@ -586,8 +611,7 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
     }
 
     if (mode == CJTAG_MODE_FLASH && !cj->has_ccfg_mac) {
-        if (!staged_fix_ccfg_mac || !ensure_page_bufs() ||
-            cjtag_fill_ccfg_mac(cj, cj->mac, scratch_page) < 0) {
+        if (!staged_fix_ccfg_mac || !ensure_page_bufs() || cjtag_fill_ccfg_mac(cj, cj->mac, scratch_page) < 0) {
             state = STATE_ERROR;
             snprintf(status_msg, sizeof status_msg,
                      staged_fix_ccfg_mac ? "Failed to write page-29 MAC %s to CCFG: %s"
@@ -613,11 +637,15 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
     state = STATE_RUNNING;
     task_busy = true;
     snprintf(status_msg, sizeof status_msg, "Locked %s (TCKC=GPIO%d, TMSC=GPIO%d) — %s…", active_mac, active_tck,
-             active_tms, mode == CJTAG_MODE_DUMP ? "dumping" : "flashing");
+             active_tms,
+             mode == CJTAG_MODE_DUMP         ? "dumping"
+             : mode == CJTAG_MODE_ENABLE_SBL ? "enabling SBL (BL_CONFIG -> 0xC5FE01C5)"
+                                             : "flashing");
     xSemaphoreGive(lock);
     ESP_LOGI(TAG, "%s", status_msg);
 
     bool slipped = false;
+    int bl_res = 0;
     char nv_diag[64] = "";
     if (mode == CJTAG_MODE_DUMP) {
         if (!cjtag_dump_fcfg1(cj, fcfg1_buf)) {
@@ -675,6 +703,15 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
             ESP_LOGI(TAG, "%s", status_msg);
             vTaskDelay(1);
         }
+    } else if (mode == CJTAG_MODE_ENABLE_SBL) {
+        current_page = CJTAG_CCFG_PAGE_IDX;
+        bl_res = cjtag_set_backdoor_any(cj, 1, false, scratch_page);
+        if (bl_res >= 0) {
+            xSemaphoreTake(lock, portMAX_DELAY);
+            active_bl_config = cj->bl_config;
+            pages_done_count = 1;
+            xSemaphoreGive(lock);
+        }
     }
 
     cjtag_release_and_reset(cj);
@@ -699,7 +736,20 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
         return;
     }
 
-    if (mode == CJTAG_MODE_DUMP) {
+    if (mode == CJTAG_MODE_ENABLE_SBL) {
+        if (bl_res < 0) {
+            state = STATE_ERROR;
+            snprintf(status_msg, sizeof status_msg, "Enable SBL failed for %s: %s", active_mac, cj->error);
+            xSemaphoreGive(lock);
+            ESP_LOGE(TAG, "%s", status_msg);
+            return;
+        }
+        snprintf(status_msg, sizeof status_msg,
+                 bl_res == 0 ? "SBL already enabled on %s (BL_CONFIG 0x%08" PRIX32 ", DIO1 low). Lift probes!"
+                             : "SBL enabled on %s (BL_CONFIG 0x%08" PRIX32
+                               ", DIO1 low, page 31 verified). Lift probes!",
+                 active_mac, active_bl_config);
+    } else if (mode == CJTAG_MODE_DUMP) {
         dump_ready = true;
         fcfg1_ready = true;
         snprintf(status_msg, sizeof status_msg, "Dump complete for %s (128 KB + 1 KB%s). Lift probes!", active_mac,
@@ -896,8 +946,7 @@ static void run_sbl_session(const sblprobe_result_t *map)
                 continue;
             }
             current_page = p;
-            if (p != CJTAG_CCFG_PAGE_IDX &&
-                (!sbl_dump_page(&sbl, p, scratch_page) || !page_write(p, scratch_page))) {
+            if (p != CJTAG_CCFG_PAGE_IDX && (!sbl_dump_page(&sbl, p, scratch_page) || !page_write(p, scratch_page))) {
                 ok = false;
                 break;
             }
@@ -1198,8 +1247,14 @@ static void task(void *arg)
         .ctx = NULL,
     };
 
+    sbl_power(NULL, false);
     for (;;) {
         if (state != STATE_ARMED && state != STATE_SLIPPED) {
+            if (sbl_powered) {
+                sbl_power(NULL, false);
+            } else {
+                power_detected = probe_power_pin();
+            }
             vTaskDelay(pdMS_TO_TICKS(150));
             continue;
         }
@@ -1374,6 +1429,16 @@ bool cjtag_task_arm(cjtag_mode_t new_mode, cjtag_transport_t transport, char *ms
         return true;
     }
 
+    bool needs_pwr = (new_mode == CJTAG_MODE_IDENTIFY)
+                         ? (transport == CJTAG_TRANSPORT_SBL2 || transport == CJTAG_TRANSPORT_WS)
+                         : (id_transport == 2);
+    if (needs_pwr && !sbl_powered && !power_detected && !probe_power_pin()) {
+        snprintf(msg, msg_cap, "No sensor detected on GPIO%d: connect sensor VCC (+) to GPIO%d (not 3V3) and GND (-)",
+                 cfg_power_pin, cfg_power_pin);
+        xSemaphoreGive(lock);
+        return false;
+    }
+
     touch_streak = 0;  // two hand-held probes: a fresh start
     need_lift = false;
     if (new_mode == CJTAG_MODE_IDENTIFY && transport != CJTAG_TRANSPORT_WS) {  // a new one replaces the last one
@@ -1392,7 +1457,13 @@ bool cjtag_task_arm(cjtag_mode_t new_mode, cjtag_transport_t transport, char *ms
         const char *label = (transport == CJTAG_TRANSPORT_SBL2) ? "SBL T/R, two probes"
                             : (transport == CJTAG_TRANSPORT_WS) ? "W/S check (experimental), two probes"
                                                                 : "cJTAG M/C, two probes";
-        snprintf(status_msg, sizeof status_msg, "Identify armed [%s]: connect the sensor", label);
+        if (transport == CJTAG_TRANSPORT_SBL2 || transport == CJTAG_TRANSPORT_WS) {
+            snprintf(status_msg, sizeof status_msg,
+                     "Identify armed [%s]: connect sensor (check VCC/+ is on GPIO%d, not 3V3)", label,
+                     OWS_PIN_STATION_POWER);
+        } else {
+            snprintf(status_msg, sizeof status_msg, "Identify armed [%s]: connect the sensor", label);
+        }
         state = STATE_ARMED;
         snprintf(msg, msg_cap, "%s", status_msg);
         xSemaphoreGive(lock);
@@ -1400,6 +1471,12 @@ bool cjtag_task_arm(cjtag_mode_t new_mode, cjtag_transport_t transport, char *ms
     }
     if (!identified) {
         snprintf(msg, msg_cap, "identify the sensor's pins first (Identify)");
+        xSemaphoreGive(lock);
+        return false;
+    }
+
+    if (new_mode == CJTAG_MODE_ENABLE_SBL && id_transport != 1) {
+        snprintf(msg, msg_cap, "Enable SBL requires cJTAG (M/C): Identify with cJTAG first");
         xSemaphoreGive(lock);
         return false;
     }
@@ -1440,6 +1517,10 @@ bool cjtag_task_arm(cjtag_mode_t new_mode, cjtag_transport_t transport, char *ms
         staged_pages = 0;
         total_pages_target = CJTAG_TOTAL_PAGES;
         snprintf(status_msg, sizeof status_msg, "Armed Station Dump [%s] — connect sensor!", tr_label);
+    } else if (new_mode == CJTAG_MODE_ENABLE_SBL) {
+        total_pages_target = 1;
+        snprintf(status_msg, sizeof status_msg,
+                 "Armed Enable SBL (BL_CONFIG -> 0xC5FE01C5, DIO1 low) [%s] — hold M/C probes steadily!", tr_label);
     } else {
         total_pages_target = staged_pages + (staged_wipe_nv ? 1u : 0u);
         snprintf(status_msg, sizeof status_msg, "Armed Station Flash [%s] (%" PRIu32 " pages) — connect sensor!",
@@ -1498,7 +1579,7 @@ const char *cjtag_task_mac(void)
 size_t cjtag_task_json(char *out, size_t cap)
 {
     static const char *state_names[] = {"idle", "armed", "running", "slipped", "done", "error"};
-    static const char *mode_names[] = {"none", "dump", "flash", "identify"};
+    static const char *mode_names[] = {"none", "dump", "flash", "identify", "enable_sbl"};
     static const char *tr_names[] = {"cjtag", "sbl", "auto", "sbl2", "ws"};
     static const char *act_tr_names[] = {"none", "cjtag", "sbl"};
 
@@ -1515,7 +1596,7 @@ size_t cjtag_task_json(char *out, size_t cap)
     int n = snprintf(out, cap,
                      "{\"state\":\"%s\",\"mode\":\"%s\",\"transport\":\"%s\",\"active_transport\":\"%s\","
                      "\"pin_a\":%d,\"pin_b\":%d,\"tck_pin\":%d,\"tms_pin\":%d,"
-                     "\"sbl_pins\":[%d,%d,%d,%d],\"power_pin\":%d,"
+                     "\"sbl_pins\":[%d,%d,%d,%d],\"power_pin\":%d,\"power_detected\":%s,"
                      "\"sbl_map\":{\"found\":%s,\"r_pad\":%d,\"t_pad\":%d,\"backdoor_pad\":%d,"
                      "\"r_gpio\":%d,\"t_gpio\":%d,\"backdoor_gpio\":%d,\"chip_id\":\"0x%08" PRIX32 "\"},"
                      "\"mac\":%s,\"user_id\":\"0x%08" PRIX32 "\",\"bl_config\":\"0x%08" PRIX32 "\","
@@ -1525,7 +1606,7 @@ size_t cjtag_task_json(char *out, size_t cap)
                      "\"id_tck\":%d,\"id_tms\":%d,\"msg\":%s}",
                      state_names[state], mode_names[mode], tr_names[cfg_transport], act_tr_names[active_transport],
                      cfg_pin_a, cfg_pin_b, active_tck, active_tms, cfg_sbl_pins[0], cfg_sbl_pins[1], cfg_sbl_pins[2],
-                     cfg_sbl_pins[3], cfg_power_pin, have_sbl_map ? "true" : "false",
+                     cfg_sbl_pins[3], cfg_power_pin, power_detected ? "true" : "false", have_sbl_map ? "true" : "false",
                      have_sbl_map ? saved_sbl_map.r_pad : -1, have_sbl_map ? saved_sbl_map.t_pad : -1,
                      have_sbl_map ? saved_sbl_map.backdoor_pad : -1, r_gpio, t_gpio, bd_gpio,
                      have_sbl_map ? saved_sbl_map.chip_id : 0u, mac_js, active_user_id, active_bl_config,

@@ -94,8 +94,8 @@ static bool page_crc(cjtag_t *c, uint32_t addr, uint32_t *out)
 }
 
 // Flash at addr equals want (len bytes, a multiple of 4)?
-static bool flash_equals_diag(cjtag_t *c, uint32_t addr, const uint8_t *want, size_t len, bool *equal,
-                              size_t *diff_off, uint8_t *p1_byte, uint8_t *p2_byte)
+static bool flash_equals_diag(cjtag_t *c, uint32_t addr, const uint8_t *want, size_t len, bool *equal, size_t *diff_off,
+                              uint8_t *p1_byte, uint8_t *p2_byte)
 {
     uint8_t b[CHUNK];
     *equal = true;
@@ -1172,14 +1172,14 @@ int cjtag_fill_ccfg_mac(cjtag_t *c, const char *mac, uint8_t *buf_4k)
     return 1;
 }
 
-int cjtag_set_backdoor(cjtag_t *c, uint8_t pin, uint8_t *buf_4k)
+int cjtag_set_backdoor_any(cjtag_t *c, uint8_t pin, bool require_ccfg_mac, uint8_t *buf_4k)
 {
     const uint32_t ccfg_off = CJTAG_CCFG_ADDR - CJTAG_CCFG_PAGE_IDX * CJTAG_PAGE;
     if (pin > CJTAG_MAX_BL_PIN) {
         fail(c, "backdoor pin out of range (DIO0-14 on the 5x5 package)");
         return -1;
     }
-    if (!c->has_ccfg_mac) {
+    if (require_ccfg_mac && !c->has_ccfg_mac) {
         fail(c, "no factory MAC in its CCFG: not touching page 31");
         return -1;
     }
@@ -1201,7 +1201,29 @@ int cjtag_set_backdoor(cjtag_t *c, uint8_t pin, uint8_t *buf_4k)
         return 0;
     }
     put_le32_(ccfg + CJTAG_CCFG_BL_CONFIG, want);
-    if (!ccfg_safe(c, was, ccfg, CCFG_MAY_BL)) {
+    if ((old & want) == want) {
+        // Only 1 -> 0 bit transitions (e.g. stock 0xFFFFFFFF -> 0xC5FE01C5): program BL_CONFIG in place without erasing
+        // page 31 or touching any other CCFG field.
+        uint8_t bl_bytes[4];
+        put_le32_(bl_bytes, want);
+        if (!program_only(c, CJTAG_CCFG_ADDR + CJTAG_CCFG_BL_CONFIG, bl_bytes, 4)) {
+            return -1;
+        }
+        bool equal = false;
+        if (!flash_equals(c, CJTAG_CCFG_PAGE_IDX * CJTAG_PAGE, buf_4k, CJTAG_PAGE, &equal) || !equal) {
+            fail(c, "page 31 read-back after BL_CONFIG program differs");
+            return -1;
+        }
+        c->bl_config = want;
+        c->page31_crc = ~crc32_update(0xFFFFFFFFu, buf_4k, CJTAG_PAGE);
+        return 1;
+    }
+    if (require_ccfg_mac) {
+        if (!ccfg_safe(c, was, ccfg, CCFG_MAY_BL)) {
+            return -1;
+        }
+    } else if (((le32(ccfg + CJTAG_CCFG_TAP_DAP_0) >> 16) & 0xFFu) != 0xC5u) {
+        fail(c, "CCFG rule: the CPU debug port must stay on");
         return -1;
     }
     if (!flash_raw(c, CJTAG_CCFG_PAGE_IDX, buf_4k)) {
@@ -1221,6 +1243,11 @@ int cjtag_set_backdoor(cjtag_t *c, uint8_t pin, uint8_t *buf_4k)
     c->bl_config = want;
     c->page31_crc = ~crc32_update(0xFFFFFFFFu, buf_4k, CJTAG_PAGE);
     return 1;
+}
+
+int cjtag_set_backdoor(cjtag_t *c, uint8_t pin, uint8_t *buf_4k)
+{
+    return cjtag_set_backdoor_any(c, pin, true, buf_4k);
 }
 
 void cjtag_release_and_reset(cjtag_t *c)

@@ -81,6 +81,8 @@ font:inherit;font-weight:600;cursor:pointer;white-space:nowrap}
 .msg.ok{color:var(--ok)}.msg.bad,dd.bad{color:var(--bad)}
 .note,.hint{color:var(--mute);font-size:13.5px;line-height:1.5;margin:8px 0 0;max-width:78ch}
 .hint{font-size:13px}
+.warnbox{margin-top:8px;padding:8px 10px;border:1px solid var(--warn);border-left:4px solid var(--warn);border-radius:8px;background:var(--soft);font-size:13px;line-height:1.45;color:var(--fg);max-width:340px}
+.warnbox.ok{border-color:var(--ok)}
 .steps{margin:8px 0 0;padding-left:22px}
 .steps li{margin:5px 0;color:var(--mute);font-size:13.5px;line-height:1.5}
 .steps b{color:var(--fg)}
@@ -185,10 +187,12 @@ tr:last-child td{border-bottom:0}
 <option value=cjtag>2 probes: cJTAG (M, C)</option>
 <option value=sbl2>2 probes: bootloader T/R</option>
 <option value=ws>2 probes: W/S (probe 1 on T or R, probe 2 on the pad to test)</option></select>
+<div id=cjpwrwarn class=warnbox hidden></div>
 <label class=check><input type=checkbox id=cjsound checked>Audio cues (lock, page ticks, slip, done)</label>
 <div class=btns style="margin-top:14px">
 <button class=btn id=cjarmid>1. Identify (hands-free)</button>
 <button class=btn id=cjarmdump disabled>2. Dump</button>
+<button class="btn ghost" id=cjarmbl disabled>Enable SBL (DIO1)</button>
 <button class="btn ghost" id=cjdisarm>Disarm</button>
 </div>
 </div>
@@ -313,14 +317,22 @@ COLOURS.map(c=>'<option value="'+c+'" style="'+colourStyle(c)+'"'+(c==v?' select
 '<option value="" style="background:var(--card);color:var(--fg)"'+(custom?' selected':'')+'>custom…</option></select>'+
 '<input class=wcol data-k='+k+' maxlength=15 value="'+(custom?esc(v):'')+'" placeholder="colour"'+(custom?'':' hidden')+'>'}
 // The harness wires by colour (saved on the relay: POST /wires), wherever a GPIO is named
-let WIRES={};
+let WIRES={},powerPin=-1,powerDetected=true;
 function wireOf(n){return WIRES[n]||''}
 function withWire(t){return String(t||'').replace(/GPIO(\d+)/g,(m,n)=>wireOf(n)?wireOf(n)+' wire '+m:m)}
-function noteWires(s){const p=s.pins||{},w=s.wires||{};WIRES={};
+function needsSwitchedPwr(){const v=$('cjtrans').value;return v=='sbl2'||v=='ws'}
+function updatePwrWarn(){const el=$('cjpwrwarn'),need=needsSwitchedPwr();
+el.hidden=!need;if(!need)return;
+const gp=powerPin>=0?withWire('GPIO'+powerPin):'the switched power GPIO';
+if(powerDetected){el.className='warnbox ok';
+el.innerHTML='<b>VCC (+) OK:</b> sensor detected on <b>'+esc(gp)+'</b>.'}
+else{el.className='warnbox';
+el.innerHTML='<b>No sensor on '+esc(gp)+':</b> connect sensor VCC (+) to <b>'+esc(gp)+'</b> (not constant 3V3) and GND (−) to enable.'}}
+function noteWires(s){const p=s.pins||{},w=s.wires||{};WIRES={};powerPin=p.power>=0?p.power:-1;
 const add=(pin,k)=>{if(pin>=0&&w[k])WIRES[pin]=w[k]};
 add(p.power,'power');add(p.r,'r');add(p.t,'t');add(p.m,'m');add(p.c,'c');add(p.s,'s');
 if(p.r>=0){document.querySelectorAll('.pinr').forEach(e=>setText(e,'GPIO'+p.r));document.querySelectorAll('.pint').forEach(e=>setText(e,'GPIO'+p.t))}
-}
+updatePwrWarn()}
 async function saveWires(k,v){const b=new URLSearchParams({[k]:v.trim()||'-'});
 const wm=$('wiremsg'),show=(ok,t)=>{showMsg($('cjmsg'),ok,t);if(wm)showMsg(wm,ok,t)};
 try{const r=await fetch('/wires',{method:'POST',body:b});show(r.ok,(await r.text()).trim());wiringKey='';poll()}
@@ -341,7 +353,7 @@ return '<div class=wrow><span class=wpad>'+r[0]+'</span><span class=wdesc>'+r[2]
 '<span class=wdot style="background:'+(colourBg(col)||'transparent')+'"></span><span class=wgpio>'+r[1]+'</span>'+
 colourSelect(r[3],col)+'</div>'}).join('');
 v+='<p class=hint>'+(st?
-'The sensor’s <b>+</b> and <b>−</b> clipped to its battery holder (battery out); the two probes on its pads: '+
+'The sensor’s <b>+</b> (on <b>'+g(p.power)+'</b>, not constant 3V3) and <b>−</b> clipped to its battery holder (battery out); the two probes on its pads: '+
 '<b>M</b>/<b>C</b> for cJTAG, <b>T</b>/<b>R</b> for the bootloader, either way round. Name each probe’s colour in its box.':
 e8?'<b>M</b>/<b>C</b> (D5/D6) are its debug port (optional, needed for stock gateway firmware). Nothing on D8 (GPIO15): it must be low at start. Name each wire’s colour in its box.':
 'Relay: the contact on all seven; <b>M</b>/<b>C</b> are its debug port. <b>+</b> on 3V3 instead also works '+
@@ -449,15 +461,20 @@ function cjQuery(){
 return 'transport='+encodeURIComponent($('cjtrans').value)}
 async function pollCjtag(){if($('probe').hidden&&cjLastState=='idle')return;try{
 const r=await fetch('/api/cjtag',{cache:'no-store'});if(!r.ok)return;const c=await r.json();
-if(!cjPinsFilled){cjPinsFilled=true;if(c.transport)$('cjtrans').value=c.transport}
+if(!cjPinsFilled){cjPinsFilled=true;if(c.transport)$('cjtrans').value=c.transport;updatePwrWarn()}
 const tr=c.active_transport&&c.active_transport!='none'?c.active_transport:(c.transport||'cjtag');
 const labels={idle:'Disarmed',armed:c.mode=='identify'?'Identifying — connect sensor':'Armed ('+c.mode+') — connect sensor',
-running:c.mode=='dump'?'Dumping…':'Flashing…',slipped:'Paused (probe slip) — reconnect sensor',
+running:c.mode=='dump'?'Dumping…':c.mode=='enable_sbl'?'Enabling SBL…':'Flashing…',slipped:'Paused (probe slip) — reconnect sensor',
 done:c.mode=='identify'?'Identified':'Complete!',error:'Error'};
 setText($('cjident'),!c.identified?'– (Identify first)':withWire(c.id_transport=='cjtag'?
 ('cJTAG: TCKC (C) = GPIO'+c.id_tck+' · TMSC (M) = GPIO'+c.id_tms):
 ('SBL: the sensor’s RX = GPIO'+c.sbl_map.r_gpio+' · its TX = GPIO'+c.sbl_map.t_gpio+' · backdoor = GPIO'+c.sbl_map.backdoor_gpio)));
-$('cjarmdump').disabled=$('cjarmflash').disabled=!c.identified;
+if(typeof c.power_detected=='boolean'){powerDetected=c.power_detected;updatePwrWarn()}
+const idPwrOk=!needsSwitchedPwr()||powerDetected;
+const actPwrOk=c.id_transport!='sbl'||powerDetected;
+$('cjarmid').disabled=!idPwrOk;
+$('cjarmdump').disabled=$('cjarmflash').disabled=!(actPwrOk&&c.identified);
+$('cjarmbl').disabled=!(c.identified&&c.id_transport=='cjtag');
 setText($('cjstate'),labels[c.state]||c.state);
 const pct=c.total_pages?Math.round(100*c.pages_done/c.total_pages):0;
 $('cjbar').style.width=pct+'%';
@@ -481,6 +498,7 @@ cjLastDoneSeq=c.done_seq;tone(523,110,0,'triangle');tone(659,110,120,'triangle')
 if(c.mode=='dump'&&c.dump_ready){dlUrl('/cjtag/dump.tar','sensor_'+c.mac+'_dump.tar',134144)}}
 cjLastState=c.state;cjLastPage=c.pages_done}catch(_){}}
 setInterval(pollCjtag,350);
+$('cjtrans').onchange=()=>{updatePwrWarn();$('cjarmid').disabled=needsSwitchedPwr()&&!powerDetected};
 $('cjarmid').onclick=async()=>{tone(520,60,0,'sine');
 const r=await fetch('/cjtag/arm?mode=identify&'+cjQuery(),{method:'POST'});const t=(await r.text()).trim();
 showMsg($('cjmsg'),r.ok,withWire(t));if(r.ok){cjLastState='armed';cjLastPage=0;pollCjtag()}};
@@ -489,6 +507,11 @@ if(t.classList.contains('wcol'))saveWires(t.dataset.k,t.value);
 if(t.classList.contains('wsel')){if(t.value===''){t.style.cssText='';const i=t.nextElementSibling;i.hidden=false;i.focus()}else saveWires(t.dataset.k,t.value)}});
 $('cjarmdump').onclick=async()=>{tone(520,60,0,'sine');
 const r=await fetch('/cjtag/arm?mode=dump&'+cjQuery(),{method:'POST'});const t=(await r.text()).trim();
+showMsg($('cjmsg'),r.ok,withWire(t));if(r.ok){cjLastState='armed';cjLastPage=0;pollCjtag()}};
+$('cjarmbl').onclick=async()=>{
+if(!confirm('Set page 31 BL_CONFIG to 0xC5FE01C5 (ROM SBL enabled, DIO1 active low)?\n\nRequires a fresh Dump of this unit first and steady power/probes.'))return;
+tone(520,60,0,'sine');
+const r=await fetch('/cjtag/arm?mode=enable_sbl&'+cjQuery(),{method:'POST'});const t=(await r.text()).trim();
 showMsg($('cjmsg'),r.ok,withWire(t));if(r.ok){cjLastState='armed';cjLastPage=0;pollCjtag()}};
 $('cjdisarm').onclick=async()=>{const r=await fetch('/cjtag/arm?mode=none',{method:'POST'});
 showMsg($('cjmsg'),r.ok,(await r.text()).trim());cjLastState='idle';pollCjtag()};

@@ -95,9 +95,11 @@ typedef bool (*cjtag_image_fn)(void *ctx, uint32_t off, uint8_t *buf, size_t n);
 int cjtag_write_image(cjtag_t *c, cjtag_image_fn image, void *ctx, uint32_t image_len, uint8_t *buf_4k);
 // The one page-31 write allowed (docs/design/v1-contact.md, #14): the ROM bootloader on, its backdoor DIO<pin>
 // active low, nothing else changed. Page 31 is read twice and compared and must match the connect's CRC; the CCFG must
-// hold a factory MAC, the CPU debug port enabled and a valid image; after the erase the page is written and verified
-// whole, and on a failure written back as it was. Returns 1 written, 0 already so, -1 refused or failed (c->error).
+// hold a factory MAC (when require_ccfg_mac is true) and keep the CPU debug port enabled; if only 1->0 bits change,
+// BL_CONFIG is programmed in place without erasing page 31, otherwise the page is erased, rewritten and verified whole
+// (and restored on failure). Returns 1 written, 0 already so, -1 refused or failed (c->error).
 int cjtag_set_backdoor(cjtag_t *c, uint8_t pin, uint8_t *buf_4k);
+int cjtag_set_backdoor_any(cjtag_t *c, uint8_t pin, bool require_ccfg_mac, uint8_t *buf_4k);
 
 // The VDDR boost for +14 dBm (TI's CCFG_FORCE_VDDR_HH, as the dongle's CCFG): on, MODE_CONF.VDDR_EXT_LOAD 0 and
 // MODE_CONF_1.ALT_DCDC_VMIN 0xC; off, 1 and 0x8 (a coin-cell sensor's). Nothing else in the CCFG changes (ccfg_safe);
