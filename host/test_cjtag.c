@@ -747,6 +747,32 @@ int main(void)
     CHECK(cjtag_connect(&cj, true));
     CHECK(cjtag_set_backdoor(&cj, 1, page_buf) == 1 && cj.bl_config == 0xC5FE01C5u);
 
+    // 8c. dongle recovery: blank CCFG MAC (all FF), wrong backdoor pin (DIO12 -> DIO1) via cjtag_set_backdoor_any
+    sim_init(&sim, NULL);
+    put_le32(sim.flash + CJTAG_CCFG_ADDR + CJTAG_CCFG_TAP_DAP_0, 0xFFC500C5u);
+    put_le32(sim.flash + CJTAG_CCFG_ADDR + CJTAG_CCFG_IMAGE_VALID, 0);
+    put_le32(sim.flash + CJTAG_CCFG_ADDR + CJTAG_CCFG_BL_CONFIG, 0xC5FE0CC5u);
+    memset(sim.flash + (size_t)CJTAG_CCFG_PAGE_IDX * CJTAG_PAGE, 0x6B, 0x100);
+    cjtag_init(&cj, &io);
+    CHECK(cjtag_connect(&cj, true) && !cj.has_ccfg_mac);
+    memcpy(orig_page31, sim.flash + (size_t)CJTAG_CCFG_PAGE_IDX * CJTAG_PAGE, CJTAG_PAGE);
+    CHECK(cjtag_set_backdoor(&cj, 1, page_buf) == -1);
+    CHECK(cjtag_set_backdoor_any(&cj, 1, false, page_buf) == 1 && cj.bl_config == 0xC5FE01C5u);
+    put_le32(orig_page31 + (CJTAG_CCFG_ADDR - CJTAG_CCFG_PAGE_IDX * CJTAG_PAGE) + CJTAG_CCFG_BL_CONFIG, 0xC5FE01C5u);
+    CHECK(memcmp(sim.flash + (size_t)CJTAG_CCFG_PAGE_IDX * CJTAG_PAGE, orig_page31, CJTAG_PAGE) == 0);
+    CHECK(cjtag_set_backdoor_any(&cj, 1, false, page_buf) == 0);
+
+    // 8d. 0xFFFFFFFF -> 0xC5FE01C5 uses program-only (no page-31 erase) regardless of CCFG MAC or IMAGE_VALID_CONF
+    sim_init(&sim, NULL);
+    put_le32(sim.flash + CJTAG_CCFG_ADDR + CJTAG_CCFG_TAP_DAP_0, 0xFFC500C5u);
+    put_le32(sim.flash + CJTAG_CCFG_ADDR + CJTAG_CCFG_IMAGE_VALID, 0xFFFFFFFFu);
+    put_le32(sim.flash + CJTAG_CCFG_ADDR + CJTAG_CCFG_BL_CONFIG, 0xFFFFFFFFu);
+    cjtag_init(&cj, &io);
+    CHECK(cjtag_connect(&cj, true));
+    erases0 = sim.erases;
+    CHECK(cjtag_set_backdoor_any(&cj, 1, false, page_buf) == 1 && cj.bl_config == 0xC5FE01C5u);
+    CHECK(sim.erases == erases0);
+
     // 9. The CCFG MAC fill (newer units: MAC in page 29, the CCFG slot blank): program only, never an erase
     sim_init(&sim, NULL);
     memcpy(sim.flash + CJTAG_PAGE29_MAC_ADDR, "77A9B885", 8);

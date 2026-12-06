@@ -904,6 +904,8 @@ static esp_err_t cjtag_arm_post(httpd_req_t *req)
         m = CJTAG_MODE_FLASH;
     } else if (!strcmp(mode_s, "identify")) {
         m = CJTAG_MODE_IDENTIFY;
+    } else if (!strcmp(mode_s, "enable_sbl")) {
+        m = CJTAG_MODE_ENABLE_SBL;
     }
     cjtag_transport_t tr = parse_transport(tr_s);
     char msg[160] = "";
