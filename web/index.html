@@ -309,8 +309,8 @@ function colourParts(c){if(!c||c.length>=16||/["'<>;\\/]/.test(c))return null;if
 function validColour(c){return !!colourParts(c)}
 function colourBg(c){const p=colourParts(c);return !p?'':p.length==1?p[0]:'repeating-linear-gradient(135deg,'+p[0]+' 0 3px,'+p[1]+' 3px 6px)'}
 function colourStyle(c){const p=colourParts(c);if(!p)return '';const bg=p.length==1?p[0]:'linear-gradient(135deg,'+p[0]+' 68%,'+p[1]+' 68%)';return 'background:'+bg+';background-color:'+p[0]+';color:'+(LIGHT[p[0].toLowerCase()]?'#000':'#fff')}
-function colourSelect(k,cur){const v=cur||'',known=COLOURS.includes(v),custom=v&&!known,
-esc=t=>String(t).replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');
+const esc=t=>String(t).replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');
+function colourSelect(k,cur){const v=cur||'',known=COLOURS.includes(v),custom=v&&!known;
 return '<select class=wsel data-k='+k+' style="'+colourStyle(v)+'" aria-label="wire colour">'+
 '<option value="-" style="background:var(--card);color:var(--fg)"'+(v?'':' selected')+'>(none)</option>'+
 COLOURS.map(c=>'<option value="'+c+'" style="'+colourStyle(c)+'"'+(c==v?' selected':'')+'>'+c+'</option>').join('')+
