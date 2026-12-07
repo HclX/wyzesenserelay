@@ -746,6 +746,16 @@ static bool is_ascii_hex_mac(const uint8_t *p)
     return memcmp(p, "00000000", 8) != 0;
 }
 
+static bool is_all_ff(const uint8_t *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] != 0xFFu) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool cjtag_connect(cjtag_t *c, bool halt_cpu)
 {
     c->error[0] = 0;
@@ -822,6 +832,10 @@ bool cjtag_connect(cjtag_t *c, bool halt_cpu)
     c->bl_config = (uint32_t)bl[0] | ((uint32_t)bl[1] << 8) | ((uint32_t)bl[2] << 16) | ((uint32_t)bl[3] << 24);
 
     const uint8_t *ccfg_mac = ccfg + 0x24;  // 0x0001FFCC
+    c->ccfg_mac_blank = is_all_ff(ccfg_mac, 8);
+    uint8_t p29_mac[8] = {0};
+    c->has_p29_mac =
+        cjtag_mem_read_block(c, CJTAG_PAGE29_MAC_ADDR, p29_mac, sizeof p29_mac) && is_ascii_hex_mac(p29_mac);
     if (is_ascii_hex_mac(ccfg_mac)) {
         memcpy(c->mac, ccfg_mac, 8);
         c->mac[8] = 0;
@@ -829,8 +843,7 @@ bool cjtag_connect(cjtag_t *c, bool halt_cpu)
     } else {
         c->has_ccfg_mac = false;
         // Stock v2 climate/motion sensors store their 8-char ASCII MAC at 0x0001D000
-        uint8_t p29_mac[8];
-        if (cjtag_mem_read_block(c, CJTAG_PAGE29_MAC_ADDR, p29_mac, sizeof p29_mac) && is_ascii_hex_mac(p29_mac)) {
+        if (c->has_p29_mac) {
             memcpy(c->mac, p29_mac, 8);
             c->mac[8] = 0;
         } else {
@@ -880,16 +893,6 @@ static bool vector_table_ok(const uint8_t *p)
     uint32_t sp = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
     uint32_t reset = (uint32_t)p[4] | ((uint32_t)p[5] << 8) | ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24);
     return sp > 0x20000000u && sp <= 0x20005000u && (reset & 1u) != 0 && reset < CJTAG_APP_END;
-}
-
-static bool is_all_ff(const uint8_t *p, size_t n)
-{
-    for (size_t i = 0; i < n; i++) {
-        if (p[i] != 0xFFu) {
-            return false;
-        }
-    }
-    return true;
 }
 
 // Erase and program one page and verify it whole. No refusals here: cjtag_flash_page (pages 0-30) and
@@ -1168,6 +1171,114 @@ int cjtag_fill_ccfg_mac(cjtag_t *c, const char *mac, uint8_t *buf_4k)
     memcpy(c->mac, m, 8);
     c->mac[8] = 0;
     c->has_ccfg_mac = true;
+    c->ccfg_mac_blank = false;
+    c->page31_crc = ~crc32_update(0xFFFFFFFFu, buf_4k, CJTAG_PAGE);
+    return 1;
+}
+
+int cjtag_repair_ccfg(cjtag_t *c, const char *new_mac, bool enable_sbl, uint8_t *buf_4k)
+{
+    const uint32_t ccfg_off = CJTAG_CCFG_ADDR - CJTAG_CCFG_PAGE_IDX * CJTAG_PAGE;
+    uint8_t m[8] = {0};
+    if (new_mac && new_mac[0] != '\0') {
+        if (strlen(new_mac) != 8) {
+            fail(c, "the MAC must be 8 hex digits");
+            return -1;
+        }
+        for (int i = 0; i < 8; i++) {
+            m[i] = (uint8_t)(new_mac[i] >= 'a' && new_mac[i] <= 'f' ? new_mac[i] - 32 : new_mac[i]);
+        }
+        if (!is_ascii_hex_mac(m)) {
+            fail(c, "the MAC must be 8 hex digits");
+            return -1;
+        }
+    } else {
+        new_mac = NULL;
+    }
+    if (!new_mac && !enable_sbl) {
+        return 0;
+    }
+    if (!cjtag_dump_page(c, CJTAG_CCFG_PAGE_IDX, buf_4k)) {
+        return -1;
+    }
+    uint32_t crc = ~crc32_update(0xFFFFFFFFu, buf_4k, CJTAG_PAGE);
+    if (crc != c->page31_crc) {
+        fail(c, "page 31 changed since the connect: not writing");
+        return -1;
+    }
+    uint8_t *ccfg = buf_4k + ccfg_off;
+    uint8_t was[CJTAG_CCFG_SIZE], now[CJTAG_CCFG_SIZE];
+    memcpy(was, ccfg, sizeof was);
+    memcpy(now, ccfg, sizeof now);
+
+    unsigned may = 0;
+    if (new_mac) {
+        memcpy(now + CJTAG_CCFG_MAC, m, 8);
+        may |= CCFG_MAY_MAC;
+    }
+    const uint32_t want_bl = 0xC5FE01C5u;  // ROM SBL enabled, DIO1 active low
+    if (enable_sbl) {
+        put_le32_(now + CJTAG_CCFG_BL_CONFIG, want_bl);
+        may |= CCFG_MAY_BL;
+    }
+    if (memcmp(was, now, sizeof was) == 0) {
+        return 0;
+    }
+    if (!ccfg_safe(c, was, now, may)) {
+        return -1;
+    }
+
+    bool one_to_zero_only = true;
+    for (uint32_t i = 0; i < CJTAG_CCFG_SIZE; i++) {
+        if ((was[i] & now[i]) != now[i]) {
+            one_to_zero_only = false;
+            break;
+        }
+    }
+
+    if (one_to_zero_only) {
+        if (new_mac && memcmp(was + CJTAG_CCFG_MAC, now + CJTAG_CCFG_MAC, 8) != 0) {
+            if (!program_only(c, CJTAG_CCFG_ADDR + CJTAG_CCFG_MAC, now + CJTAG_CCFG_MAC, 8)) {
+                return -1;
+            }
+        }
+        if (enable_sbl && memcmp(was + CJTAG_CCFG_BL_CONFIG, now + CJTAG_CCFG_BL_CONFIG, 4) != 0) {
+            if (!program_only(c, CJTAG_CCFG_ADDR + CJTAG_CCFG_BL_CONFIG, now + CJTAG_CCFG_BL_CONFIG, 4)) {
+                return -1;
+            }
+        }
+        memcpy(ccfg, now, sizeof now);
+        bool equal = false;
+        if (!flash_equals(c, CJTAG_CCFG_PAGE_IDX * CJTAG_PAGE, buf_4k, CJTAG_PAGE, &equal) || !equal) {
+            fail(c, "page 31 read-back after CCFG repair differs");
+            return -1;
+        }
+    } else {
+        memcpy(ccfg, now, sizeof now);
+        if (!flash_raw(c, CJTAG_CCFG_PAGE_IDX, buf_4k)) {
+            char why[sizeof c->error];
+            snprintf(why, sizeof why, "%s", c->error);
+            memcpy(ccfg, was, sizeof was);
+            for (int i = 0; i < 3; i++) {
+                if (flash_raw(c, CJTAG_CCFG_PAGE_IDX, buf_4k)) {
+                    snprintf(c->error, sizeof c->error, "page 31 restored; CCFG repair failed: %.40s", why);
+                    return -1;
+                }
+            }
+            snprintf(c->error, sizeof c->error, "CCFG repair failed and page 31 NOT restored: restore the backup");
+            return -1;
+        }
+    }
+
+    if (new_mac) {
+        memcpy(c->mac, m, 8);
+        c->mac[8] = 0;
+        c->has_ccfg_mac = true;
+        c->ccfg_mac_blank = false;
+    }
+    if (enable_sbl) {
+        c->bl_config = want_bl;
+    }
     c->page31_crc = ~crc32_update(0xFFFFFFFFu, buf_4k, CJTAG_PAGE);
     return 1;
 }

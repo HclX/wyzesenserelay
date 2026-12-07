@@ -1,5 +1,6 @@
 #include "web.h"
 
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -874,10 +875,60 @@ static esp_err_t cjtag_get(httpd_req_t *req)
     if (refused_station_disabled(req)) {
         return ESP_OK;
     }
-    static char out[2048];  // the station's status: a long message and the identification (one request at a time)
+    static char out[8192];  // station status, health diagnostics, and up to 64 deduplicated dump manifests
     size_t n = cjtag_task_json(out, sizeof out);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, out, (ssize_t)n);
+}
+
+static esp_err_t cjtag_power_post(httpd_req_t *req)
+{
+    if (!require_auth(req) || refused_station_disabled(req)) {
+        return ESP_OK;
+    }
+    char query[64] = "", v[8] = "", msg[160] = "";
+    httpd_req_get_url_query_str(req, query, sizeof query);
+    if (httpd_query_key_value(query, "on", v, sizeof v) != ESP_OK || !v[0]) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "expected on=0|1");
+    }
+    bool on = (v[0] == '1' || !strcmp(v, "true"));
+    cjtag_task_set_bench_power(on, msg, sizeof msg);
+    return httpd_resp_sendstr(req, msg);
+}
+
+static esp_err_t cjtag_provision_post(httpd_req_t *req)
+{
+    if (!require_auth(req) || refused_station_disabled(req)) {
+        return ESP_OK;
+    }
+    char query[160] = "", tr_s[16] = "", v[12] = "", msg[160] = "";
+    httpd_req_get_url_query_str(req, query, sizeof query);
+    httpd_query_key_value(query, "transport", tr_s, sizeof tr_s);
+    bool auto_fix = !(httpd_query_key_value(query, "auto_fix", v, sizeof v) == ESP_OK && v[0] == '0');
+    bool force_dump = (httpd_query_key_value(query, "force_dump", v, sizeof v) == ESP_OK && v[0] == '1');
+    bool flash_staged = !(httpd_query_key_value(query, "flash", v, sizeof v) == ESP_OK && v[0] == '0');
+    bool wipe_nv = (httpd_query_key_value(query, "nv", v, sizeof v) == ESP_OK && !strcmp(v, "wipe"));
+    cjtag_transport_t tr = parse_transport(tr_s);
+    if (!cjtag_task_arm_provision(tr, auto_fix, force_dump, flash_staged, wipe_nv, msg, sizeof msg)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, msg);
+    }
+    return httpd_resp_sendstr(req, msg);
+}
+
+static esp_err_t cjtag_repair_post(httpd_req_t *req)
+{
+    if (!require_auth(req) || refused_station_disabled(req)) {
+        return ESP_OK;
+    }
+    char query[160] = "", mac_s[16] = "", v[12] = "", msg[160] = "";
+    httpd_req_get_url_query_str(req, query, sizeof query);
+    httpd_query_key_value(query, "mac", mac_s, sizeof mac_s);
+    bool enable_sbl = !(httpd_query_key_value(query, "sbl", v, sizeof v) == ESP_OK && v[0] == '0');
+    bool flash_after = (httpd_query_key_value(query, "flash", v, sizeof v) == ESP_OK && v[0] == '1');
+    if (!cjtag_task_arm_repair(mac_s, enable_sbl, flash_after, msg, sizeof msg)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, msg);
+    }
+    return httpd_resp_sendstr(req, msg);
 }
 
 static esp_err_t cjtag_arm_post(httpd_req_t *req)
@@ -920,24 +971,39 @@ static esp_err_t cjtag_stage_post(httpd_req_t *req)
     if (!require_auth(req) || refused_station_disabled(req)) {
         return ESP_OK;
     }
+    char query[160] = "", nv[8] = "", fix_mac[8] = "", tr_s[16] = "", arm_s[8] = "", clear_s[8] = "", msg[160] = "";
+    httpd_req_get_url_query_str(req, query, sizeof query);
+    if (httpd_query_key_value(query, "clear", clear_s, sizeof clear_s) == ESP_OK && clear_s[0] == '1') {
+        cjtag_task_stage_clear();
+        return httpd_resp_sendstr(req, "Staged image cleared.");
+    }
     if (req->content_len <= 0 || req->content_len > MAX_CONTACT_IMAGE + 2048) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
                                    "an image for pages 0-29, a multiple of 4 bytes (a form field image, or the body)");
     }
-    char query[160] = "", nv[8] = "", fix_mac[8] = "", tr_s[16] = "", msg[160] = "";
-    httpd_req_get_url_query_str(req, query, sizeof query);
     httpd_query_key_value(query, "nv", nv, sizeof nv);
     httpd_query_key_value(query, "fix_mac", fix_mac, sizeof fix_mac);
     httpd_query_key_value(query, "transport", tr_s, sizeof tr_s);
+    bool auto_arm = !(httpd_query_key_value(query, "arm", arm_s, sizeof arm_s) == ESP_OK && arm_s[0] == '0');
     cjtag_transport_t tr = parse_transport(tr_s);
-    if (!cjtag_task_stage_begin(!strcmp(nv, "wipe"), !strcmp(fix_mac, "1"), msg, sizeof msg)) {
+    if (!cjtag_task_stage_begin(!strcmp(nv, "wipe"), !strcmp(fix_mac, "1"), auto_arm, msg, sizeof msg)) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, msg);
     }
     bool rx_ok = receive(req, "image", to_cjtag_stage, NULL);
-    if (!cjtag_task_stage_end(rx_ok, tr, msg, sizeof msg)) {
+    if (!cjtag_task_stage_end(rx_ok, tr, auto_arm, msg, sizeof msg)) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, msg);
     }
     return httpd_resp_sendstr(req, msg);
+}
+
+static int parse_slot_query(httpd_req_t *req)
+{
+    char query[96] = "", s[12] = "";
+    httpd_req_get_url_query_str(req, query, sizeof query);
+    if (httpd_query_key_value(query, "slot", s, sizeof s) == ESP_OK && s[0]) {
+        return atoi(s);
+    }
+    return -1;
 }
 
 static esp_err_t cjtag_dump_get(httpd_req_t *req)
@@ -945,27 +1011,28 @@ static esp_err_t cjtag_dump_get(httpd_req_t *req)
     if (!require_auth(req) || refused_station_disabled(req)) {
         return ESP_OK;
     }
+    int slot = parse_slot_query(req);
+    station_dump_info_t info;
+    if (!cjtag_task_get_dump_slot_info(slot, &info)) {
+        return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "no completed station flash dump available");
+    }
     uint8_t *page = malloc(CJTAG_PAGE);
     if (!page) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
     }
-    if (!cjtag_task_get_dump_page(0, page)) {
-        free(page);
-        return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "no completed station flash dump available");
-    }
     char disp[80];
-    snprintf(disp, sizeof disp, "attachment; filename=\"sensor_%s_flash.bin\"", cjtag_task_mac());
+    snprintf(disp, sizeof disp, "attachment; filename=\"sensor_%s_flash.bin\"", info.mac[0] ? info.mac : "UNKNOWN");
     httpd_resp_set_type(req, "application/octet-stream");
     httpd_resp_set_hdr(req, "Content-Disposition", disp);
     for (uint32_t p = 0; p < CJTAG_TOTAL_PAGES; p++) {
-        if (!cjtag_task_get_dump_page(p, page) ||
+        if (!cjtag_task_get_dump_slot_page(slot, p, page) ||
             httpd_resp_send_chunk(req, (const char *)page, CJTAG_PAGE) != ESP_OK) {
             free(page);
             return ESP_FAIL;
         }
     }
     free(page);
-    cjtag_task_note_dump_downloaded();
+    cjtag_task_note_slot_exported(slot);
     return httpd_resp_send_chunk(req, NULL, 0);
 }
 
@@ -974,16 +1041,21 @@ static esp_err_t cjtag_fcfg1_get(httpd_req_t *req)
     if (!require_auth(req) || refused_station_disabled(req)) {
         return ESP_OK;
     }
+    int slot = parse_slot_query(req);
+    station_dump_info_t info;
+    if (!cjtag_task_get_dump_slot_info(slot, &info)) {
+        return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "no completed cJTAG FCFG1 dump available");
+    }
     uint8_t *fcfg1 = malloc(CJTAG_FCFG1_SIZE);
     if (!fcfg1) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
     }
-    if (!cjtag_task_get_fcfg1(fcfg1)) {
+    if (!cjtag_task_get_dump_slot_fcfg1(slot, fcfg1)) {
         free(fcfg1);
         return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "no completed cJTAG FCFG1 dump available");
     }
     char disp[80];
-    snprintf(disp, sizeof disp, "attachment; filename=\"sensor_%s_fcfg1.bin\"", cjtag_task_mac());
+    snprintf(disp, sizeof disp, "attachment; filename=\"sensor_%s_fcfg1.bin\"", info.mac[0] ? info.mac : "UNKNOWN");
     httpd_resp_set_type(req, "application/octet-stream");
     httpd_resp_set_hdr(req, "Content-Disposition", disp);
     esp_err_t err = httpd_resp_send(req, (const char *)fcfg1, CJTAG_FCFG1_SIZE);
@@ -1013,55 +1085,174 @@ static void write_tar_header(uint8_t *hdr, const char *name, uint32_t size)
     hdr[155] = ' ';
 }
 
+static esp_err_t send_tar_slot(httpd_req_t *req, int slot, const station_dump_info_t *info, uint8_t *page)
+{
+    uint8_t fcfg1[CJTAG_FCFG1_SIZE];
+    if (!cjtag_task_get_dump_slot_fcfg1(slot, fcfg1)) {
+        return ESP_FAIL;
+    }
+    const char *mac = info->mac[0] ? info->mac : "UNKNOWN";
+    uint8_t hdr[512];
+    char fname[80];
+    snprintf(fname, sizeof fname, "sensor_%s_%016" PRIX64 "_flash.bin", mac, info->ieee_mac);
+    write_tar_header(hdr, fname, CJTAG_TOTAL_PAGES * CJTAG_PAGE);
+    if (httpd_resp_send_chunk(req, (const char *)hdr, sizeof hdr) != ESP_OK) {
+        return ESP_FAIL;
+    }
+    for (uint32_t p = 0; p < CJTAG_TOTAL_PAGES; p++) {
+        if (!cjtag_task_get_dump_slot_page(slot, p, page) ||
+            httpd_resp_send_chunk(req, (const char *)page, CJTAG_PAGE) != ESP_OK) {
+            return ESP_FAIL;
+        }
+    }
+    snprintf(fname, sizeof fname, "sensor_%s_%016" PRIX64 "_fcfg1.bin", mac, info->ieee_mac);
+    write_tar_header(hdr, fname, CJTAG_FCFG1_SIZE);
+    if (httpd_resp_send_chunk(req, (const char *)hdr, sizeof hdr) != ESP_OK ||
+        httpd_resp_send_chunk(req, (const char *)fcfg1, sizeof fcfg1) != ESP_OK) {
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
 static esp_err_t cjtag_dump_tar_get(httpd_req_t *req)
 {
     if (!require_auth(req) || refused_station_disabled(req)) {
         return ESP_OK;
     }
+    char query[96] = "", all_s[8] = "", unexp_s[8] = "";
+    httpd_req_get_url_query_str(req, query, sizeof query);
+    bool all = (httpd_query_key_value(query, "all", all_s, sizeof all_s) == ESP_OK && all_s[0] == '1');
+    bool only_unexp =
+        (httpd_query_key_value(query, "unexported", unexp_s, sizeof unexp_s) == ESP_OK && unexp_s[0] == '1');
+
+    int slots[STATION_DUMP_SLOTS];
+    char first_mac[9] = "UNKNOWN";
+    int count = 0;
+
+    if (all || only_unexp) {
+        for (int i = 0; i < (int)STATION_DUMP_SLOTS; i++) {
+            station_dump_info_t info;
+            if (cjtag_task_get_dump_slot_info(i, &info) && (!only_unexp || !info.exported)) {
+                if (count == 0 && info.mac[0]) {
+                    memcpy(first_mac, info.mac, sizeof first_mac);
+                }
+                slots[count++] = i;
+            }
+        }
+    } else {
+        int slot = parse_slot_query(req);
+        if (slot < 0) {
+            slot = cjtag_task_latest_dump_slot();
+        }
+        station_dump_info_t info;
+        if (slot >= 0 && cjtag_task_get_dump_slot_info(slot, &info)) {
+            if (info.mac[0]) {
+                memcpy(first_mac, info.mac, sizeof first_mac);
+            }
+            slots[0] = slot;
+            count = 1;
+        }
+    }
+
+    if (count == 0) {
+        return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "no matching station dump available");
+    }
     uint8_t *page = malloc(CJTAG_PAGE);
     if (!page) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
     }
-    uint8_t fcfg1[CJTAG_FCFG1_SIZE];
-    if (!cjtag_task_get_dump_page(0, page) || !cjtag_task_get_fcfg1(fcfg1)) {
-        free(page);
-        return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "no completed station dump available");
+    char disp[96];
+    if (count == 1) {
+        snprintf(disp, sizeof disp, "attachment; filename=\"sensor_%s_dump.tar\"", first_mac);
+    } else {
+        snprintf(disp, sizeof disp, "attachment; filename=\"ows_station_%d_dumps.tar\"", count);
     }
-    const char *mac = cjtag_task_mac();
-    char disp[80], fname[64];
-    snprintf(disp, sizeof disp, "attachment; filename=\"sensor_%s_dump.tar\"", mac);
     httpd_resp_set_type(req, "application/x-tar");
     httpd_resp_set_hdr(req, "Content-Disposition", disp);
 
-    uint8_t hdr[512];
-    snprintf(fname, sizeof fname, "sensor_%s_flash.bin", mac);
-    write_tar_header(hdr, fname, CJTAG_TOTAL_PAGES * CJTAG_PAGE);
-    if (httpd_resp_send_chunk(req, (const char *)hdr, sizeof hdr) != ESP_OK) {
-        free(page);
-        return ESP_FAIL;
-    }
-    for (uint32_t p = 0; p < CJTAG_TOTAL_PAGES; p++) {
-        if (!cjtag_task_get_dump_page(p, page) ||
-            httpd_resp_send_chunk(req, (const char *)page, CJTAG_PAGE) != ESP_OK) {
+    for (int i = 0; i < count; i++) {
+        station_dump_info_t info;
+        if (!cjtag_task_get_dump_slot_info(slots[i], &info) || send_tar_slot(req, slots[i], &info, page) != ESP_OK) {
             free(page);
             return ESP_FAIL;
         }
     }
     free(page);
 
-    snprintf(fname, sizeof fname, "sensor_%s_fcfg1.bin", mac);
-    write_tar_header(hdr, fname, CJTAG_FCFG1_SIZE);
-    if (httpd_resp_send_chunk(req, (const char *)hdr, sizeof hdr) != ESP_OK ||
-        httpd_resp_send_chunk(req, (const char *)fcfg1, sizeof fcfg1) != ESP_OK) {
+    uint8_t zhdr[512] = {0};
+    if (httpd_resp_send_chunk(req, (const char *)zhdr, sizeof zhdr) != ESP_OK ||
+        httpd_resp_send_chunk(req, (const char *)zhdr, sizeof zhdr) != ESP_OK) {
         return ESP_FAIL;
     }
-    memset(hdr, 0, sizeof hdr);
-    if (httpd_resp_send_chunk(req, (const char *)hdr, sizeof hdr) != ESP_OK ||
-        httpd_resp_send_chunk(req, (const char *)hdr, sizeof hdr) != ESP_OK) {
-        return ESP_FAIL;
+    for (int i = 0; i < count; i++) {
+        cjtag_task_note_slot_exported(slots[i]);
     }
-    cjtag_task_note_dump_downloaded();
     return httpd_resp_send_chunk(req, NULL, 0);
+}
+
+static esp_err_t cjtag_dumps_clear_post(httpd_req_t *req)
+{
+    if (!require_auth(req) || refused_station_disabled(req)) {
+        return ESP_OK;
+    }
+    char query[64] = "", all_s[8] = "", msg[128] = "";
+    httpd_req_get_url_query_str(req, query, sizeof query);
+    bool all = (httpd_query_key_value(query, "all", all_s, sizeof all_s) == ESP_OK && all_s[0] == '1');
+    if (!cjtag_task_clear_dumps(!all, msg, sizeof msg)) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, msg);
+    }
+    return httpd_resp_sendstr(req, msg);
+}
+
+static esp_err_t cjtag_history_get(httpd_req_t *req)
+{
+    if (refused_station_disabled(req)) {
+        return ESP_OK;
+    }
+    char *out = malloc(6144);
+    if (!out) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+    }
+    size_t n = cjtag_task_history_json(out, 6144);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_send(req, out, (ssize_t)n);
+    free(out);
+    return err;
+}
+
+static esp_err_t cjtag_history_post(httpd_req_t *req)
+{
+    if (!require_auth(req) || refused_station_disabled(req)) {
+        return ESP_OK;
+    }
+    char query[64] = "", clr[8] = "", msg[160] = "";
+    httpd_req_get_url_query_str(req, query, sizeof query);
+    if (httpd_query_key_value(query, "clear", clr, sizeof clr) == ESP_OK && clr[0] == '1') {
+        if (!cjtag_task_history_clear(msg, sizeof msg)) {
+            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, msg);
+        }
+        return httpd_resp_sendstr(req, msg);
+    }
+    if (req->content_len <= 0 || req->content_len > 4096) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "expected MAC / IEEE MAC list (up to 4096 bytes)");
+    }
+    char *body = malloc((size_t)req->content_len + 1);
+    if (!body) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+    }
+    int got = 0;
+    while (got < req->content_len) {
+        int r = httpd_req_recv(req, body + got, (size_t)(req->content_len - got));
+        if (r <= 0) {
+            free(body);
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "short body");
+        }
+        got += r;
+    }
+    body[got] = '\0';
+    cjtag_task_history_import(body, (size_t)got, msg, sizeof msg);
+    free(body);
+    return httpd_resp_sendstr(req, msg);
 }
 
 static bool to_ota(void *ctx, const uint8_t *data, size_t len)
@@ -1096,7 +1287,7 @@ void web_start(void)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 8192;
     cfg.recv_wait_timeout = 30;
-    cfg.max_uri_handlers = 32;
+    cfg.max_uri_handlers = 40;
     httpd_handle_t h;
     if (httpd_start(&h, &cfg) != ESP_OK) {
         ESP_LOGE(TAG, "the web server did not start");
@@ -1125,10 +1316,16 @@ void web_start(void)
         {.uri = "/debug/page31", .method = HTTP_POST, .handler = debug_page31_handler},
         {.uri = "/api/cjtag", .method = HTTP_GET, .handler = cjtag_get},
         {.uri = "/cjtag/arm", .method = HTTP_POST, .handler = cjtag_arm_post},
+        {.uri = "/cjtag/power", .method = HTTP_POST, .handler = cjtag_power_post},
+        {.uri = "/cjtag/provision", .method = HTTP_POST, .handler = cjtag_provision_post},
+        {.uri = "/cjtag/repair", .method = HTTP_POST, .handler = cjtag_repair_post},
         {.uri = "/cjtag/stage", .method = HTTP_POST, .handler = cjtag_stage_post},
         {.uri = "/cjtag/dump.bin", .method = HTTP_GET, .handler = cjtag_dump_get},
         {.uri = "/cjtag/fcfg1.bin", .method = HTTP_GET, .handler = cjtag_fcfg1_get},
         {.uri = "/cjtag/dump.tar", .method = HTTP_GET, .handler = cjtag_dump_tar_get},
+        {.uri = "/cjtag/dumps/clear", .method = HTTP_POST, .handler = cjtag_dumps_clear_post},
+        {.uri = "/cjtag/history", .method = HTTP_GET, .handler = cjtag_history_get},
+        {.uri = "/cjtag/history", .method = HTTP_POST, .handler = cjtag_history_post},
         {.uri = "/wires", .method = HTTP_POST, .handler = wires_post},
     };
     for (size_t i = 0; i < sizeof uris / sizeof uris[0]; i++) {
