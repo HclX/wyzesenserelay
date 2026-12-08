@@ -52,6 +52,8 @@ typedef struct {
     uint64_t ieee_mac;       // FCFG1 64-bit IEEE 802.15.4 MAC (0x500012F0)
     char mac[9];             // 8-char uppercase hex sensor MAC + NUL
     bool has_ccfg_mac;       // true if page 31 CCFG + 0x24 holds a valid 8-char ASCII hex MAC
+    bool has_p29_mac;        // true if page 29 (0x0001D000) holds a valid 8-char ASCII hex MAC
+    bool ccfg_mac_blank;     // true if page 31 CCFG + 0x24 (8 bytes) is all 0xFF
     uint32_t bl_config;      // CCFG BL_CONFIG word at 0x0001FFD8
     uint32_t page31_crc;     // IEEE CRC32 of page 31 read at connect time
     char written_pages[96];  // the pages cjtag_write_image wrote, e.g. "0 1 23 31"
@@ -110,6 +112,11 @@ int cjtag_set_vddr_boost(cjtag_t *c, bool on, uint8_t *buf_4k);
 // MAC needs no 0 -> 1 bit); page 31 read twice before and verified whole after. Returns 1 written, 0 already so, -1
 // refused (slot not blank, MAC not the page-29 one) or failed (c->error).
 int cjtag_fill_ccfg_mac(cjtag_t *c, const char *mac, uint8_t *buf_4k);
+// Unified safe CCFG repair (page 31) for the provisioning station: optionally writes an 8-char hex MAC to 0x1FFCC
+// and/or enables ROM SBL (BL_CONFIG = 0xC5FE01C5, DIO1 active low). Uses program-only (no erase) whenever only 1->0
+// bit transitions are needed; otherwise performs a single guarded erase-and-rewrite (double-read CRC, ccfg_safe,
+// full-page verify, 3x rollback on failure). Returns 1 written, 0 already satisfied, -1 refused or failed (c->error).
+int cjtag_repair_ccfg(cjtag_t *c, const char *new_mac, bool enable_sbl, uint8_t *buf_4k);
 // Bring-up: halts the CPU, reads r0-r3, r12, sp, lr, pc, xpsr, msp, psp into regs, and lets it run on
 #define CJTAG_SAMPLE_REGS 11
 bool cjtag_sample(cjtag_t *c, uint32_t regs[CJTAG_SAMPLE_REGS]);

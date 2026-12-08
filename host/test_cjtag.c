@@ -849,7 +849,53 @@ int main(void)
         CHECK(cjtag_write_page31_code(&cj, code, page_buf, orig) == -1 && memcmp(p31, before, CJTAG_PAGE) == 0);
     }
 
-    // 11. Clean release and VECTRESET (0x05FA0001)
+    // 11. Unified CCFG repair (program-only 1->0, single-erase corrupt MAC + SBL, rollback on failure)
+    {
+        static uint8_t before[CJTAG_PAGE];
+        uint8_t *p31 = sim.flash + (size_t)CJTAG_CCFG_PAGE_IDX * CJTAG_PAGE;
+        uint8_t *cc = sim.flash + CJTAG_CCFG_ADDR;
+
+        // Case A: Blank CCFG MAC (all FF) + Blank BL_CONFIG (0xFFFFFFFF) -> program-only (0 erases)
+        sim_init(&sim, "77A1B2C3");
+        put_le32(cc + CJTAG_CCFG_TAP_DAP_0, 0xFFC500C5u);
+        put_le32(cc + CJTAG_CCFG_IMAGE_VALID, 0);
+        memset(cc + CJTAG_CCFG_MAC, 0xFF, 8);
+        put_le32(cc + CJTAG_CCFG_BL_CONFIG, 0xFFFFFFFFu);
+        memset(sim.flash + CJTAG_PAGE29_MAC_ADDR, 0xFF, 8);  // no page-29 MAC either
+        cjtag_init(&cj, &io);
+        CHECK(cjtag_connect(&cj, true) && !cj.has_ccfg_mac && !cj.has_p29_mac && cj.ccfg_mac_blank);
+        int erases_before = sim.erases;
+        CHECK(cjtag_repair_ccfg(&cj, "77b4c5d6", true, page_buf) == 1);
+        CHECK(sim.erases == erases_before);  // program-only, no erase!
+        CHECK(cj.has_ccfg_mac && !cj.ccfg_mac_blank && strcmp(cj.mac, "77B4C5D6") == 0);
+        CHECK(cj.bl_config == 0xC5FE01C5u);
+        CHECK(memcmp(cc + CJTAG_CCFG_MAC, "77B4C5D6", 8) == 0);
+        CHECK(le32(cc + CJTAG_CCFG_BL_CONFIG) == 0xC5FE01C5u);
+        CHECK(cjtag_repair_ccfg(&cj, "77B4C5D6", true, page_buf) == 0);  // already satisfied
+
+        // Case B: Corrupt non-FF MAC slot + disabled BL_CONFIG (0x00FE0100) -> single erase-and-rewrite
+        sim_init(&sim, "77A1B2C3");
+        put_le32(cc + CJTAG_CCFG_TAP_DAP_0, 0xFFC500C5u);
+        put_le32(cc + CJTAG_CCFG_IMAGE_VALID, 0);
+        memcpy(cc + CJTAG_CCFG_MAC, "\x00\x11\x22\x33\x44\x55\x66\x77", 8);
+        put_le32(cc + CJTAG_CCFG_BL_CONFIG, 0x00FE0100u);
+        memcpy(before, p31, CJTAG_PAGE);
+        cjtag_init(&cj, &io);
+        CHECK(cjtag_connect(&cj, true) && !cj.has_ccfg_mac && !cj.ccfg_mac_blank);
+        // Failed program rolls back page 31 intact
+        sim.fail_programs = 1;
+        CHECK(cjtag_repair_ccfg(&cj, "77C1D2E3", true, page_buf) == -1 && strstr(cj.error, "restored"));
+        CHECK(memcmp(p31, before, CJTAG_PAGE) == 0);
+        // Succeeds in a single erase
+        erases_before = sim.erases;
+        CHECK(cjtag_repair_ccfg(&cj, "77C1D2E3", true, page_buf) == 1);
+        CHECK(sim.erases == erases_before + 1);
+        CHECK(cj.has_ccfg_mac && strcmp(cj.mac, "77C1D2E3") == 0 && cj.bl_config == 0xC5FE01C5u);
+        // Invalid MAC rejected
+        CHECK(cjtag_repair_ccfg(&cj, "ZZZZZZZZ", false, page_buf) == -1);
+    }
+
+    // 12. Clean release and VECTRESET (0x05FA0001)
     cjtag_release_and_reset(&cj);
     CHECK(sim.aircr == 0x05FA0001u);
     CHECK(!sim.in_oscan1);

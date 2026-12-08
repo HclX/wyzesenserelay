@@ -1,5 +1,6 @@
 #include "cjtag_task.h"
 
+#include <ctype.h>
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -16,12 +17,32 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "mbedtls/sha256.h"
+#include "nvs.h"
+#include "pins.h"
 #include "sbl.h"
 #include "sblprobe.h"
 #include "settings.h"
-#include "pins.h"
 
 #define SBL_UART UART_NUM_2
+
+// Inactive OTA partition (1.5 MB = 0x180000 = 384 x 4 KB sectors) layout:
+//   0x00000..0x1FFFF  (32 sectors = 128 KB): Staging region for target firmware (pages 0-29)
+//   0x20000..0x5FFFF  (64 sectors = 256 KB): 64 sensor dump manifests (1 sector each: header + 1 KB FCFG1 + exported flag)
+//   0x60000..0x17FFFF (288 sectors = 1152 KB): Content-addressed 4 KB page pool (SHA-256 deduped; all-FF pages use 0 sectors)
+#define STAGE_OFF            0x00000u
+#define STAGE_SIZE           0x20000u
+#define MANIFEST_BASE_OFF    0x20000u
+#define MANIFEST_SLOT_SIZE   0x1000u
+#define MANIFEST_FCFG1_OFF   0x400u
+#define MANIFEST_EXP_OFF     0x800u
+#define POOL_BASE_OFF        0x60000u
+#define POOL_SLOT_SIZE       0x1000u
+#define POOL_SLOT_BLANK      0xFFFFu      // sentinel for an all-0xFF 4 KB page (zero pool sectors used)
+#define DUMP_MANIFEST_MAGIC  0x54534143u  // "CAST"
+#define DUMP_MANIFEST_VER    2u
+#define DUMP_EXPORTED_MAGIC  0x50584501u  // "EXP\x01"
+#define BL_CONFIG_ENABLE_SBL 0xC5FE01C5u
 
 static const char *TAG = "station";
 
@@ -34,22 +55,75 @@ typedef enum {
     STATE_ERROR,
 } task_state_t;
 
+typedef enum {
+    PHASE_NONE = 0,
+    PHASE_DUMP,
+    PHASE_REPAIR,
+    PHASE_FLASH,
+} run_phase_t;
+
 typedef struct {
     int tck_pin;
     int tms_pin;
 } esp_pin_ctx_t;
 
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t seq;
+    uint64_t ieee_mac;
+    uint32_t user_id;
+    uint32_t bl_config;
+    char mac[9];
+    uint8_t flags;
+    uint8_t reserved[6];
+    uint16_t page_slot[CJTAG_TOTAL_PAGES];
+} dump_manifest_t;
+
+typedef struct {
+    uint64_t ieee_mac;  // 0 if imported by 8-char ASCII MAC only
+    char mac[8];        // 8-char uppercase hex MAC (not NUL-terminated)
+} backup_entry_t;
+
+typedef struct {
+    bool valid;
+    bool has_ccfg_mac;
+    bool has_p29_mac;
+    bool ccfg_mac_blank;
+    uint8_t sbl_state;  // 0=unknown, 1=ok, 2=enable_no_erase (1->0), 3=needs_erase
+    bool in_history;
+    int cached_slot;
+} sensor_health_t;
+
 static SemaphoreHandle_t lock;
 static const esp_partition_t *page_part;
-static bool page_part_erased;
+static bool stage_erased;
 static uint8_t scratch_page[CJTAG_PAGE];
 static uint8_t fcfg1_buf[CJTAG_FCFG1_SIZE];
 
+// Persistent dump cache metadata (scanned from inactive OTA partition at boot)
+static station_dump_info_t dump_slots[STATION_DUMP_SLOTS];
+static uint32_t dump_seq_next = 1;
+static int active_dump_slot = -1;
+static bool active_dump_erased;
+static uint16_t active_dump_pages[CJTAG_TOTAL_PAGES];
+static bool pool_valid[STATION_POOL_SLOTS];
+static uint8_t pool_hash[STATION_POOL_SLOTS][16];  // 128-bit SHA-256 prefix (verified byte-for-byte on hit)
+static uint8_t pool_cmp_buf[CJTAG_PAGE];
+
+// Persistent NVS backup history ("ows_st" / "history")
+static backup_entry_t history_entries[STATION_HISTORY_MAX];
+static size_t history_count;
+
 static volatile task_state_t state = STATE_IDLE;
 static volatile cjtag_mode_t mode = CJTAG_MODE_NONE;
+static volatile run_phase_t run_phase = PHASE_NONE;
 static volatile cjtag_transport_t cfg_transport = CJTAG_TRANSPORT_CJTAG;
 static volatile uint8_t active_transport;  // 0 = none, 1 = cjtag, 2 = sbl
 static volatile bool task_busy;
+
+// Bench power mode: keep VCC (+) continuously high when idle/done
+static volatile bool bench_power;
 
 static const int cfg_pin_a = OWS_PIN_STATION_A;  // fixed: pins.h (the relay's harness)
 static const int cfg_pin_b = OWS_PIN_STATION_B;
@@ -70,30 +144,35 @@ static int sbl_active_rx_pad = -1;
 static int sbl_active_tx_pad = -1;
 static bool sbl_powered;
 static bool sbl_pad_released[SBLPROBE_PADS] = {true, true, true, true};
-// The identification (the user, 2026-11-06: identify, then dump or flash as separate steps): what Identify found and
-// confirmed, the only pins Dump and Flash use; they assume the operator puts a sensor back on the same pads.
+
+// Identification remembered for legacy 2-step Dump/Flash/Enable SBL
 static bool identified;
 static uint8_t id_transport;  // 1 = cjtag, 2 = sbl
 static int id_tck = -1, id_tms = -1;
 static char id_mac[9];
-static bool have_sbl_map;  // id_transport == 2: saved_sbl_map holds the pads
-static int id_pads = 4;    // SBL: 4 pads (a fixture on R, T, S, W) or 2 (hand-held probes on R, T)
+static bool have_sbl_map;
+static int id_pads = 4;
+static sblprobe_result_t saved_sbl_map;
 
-// Two hand-held probes (the user, 2026-11-07: + and - clipped to the battery holder, two hands on the sensor's TX and
-// RX): the station tries only once both probes have been on the sensor for 200 ms, and after an attempt that found
-// nothing, only once they have been lifted and put back. "On the sensor" is a 20 us pull-up pulse on the probe with
-// the sensor unpowered (its supply pin driven low): in the air the line reads high at once; on a pad, that pin's
-// protection diode into the unpowered supply holds it near 0.5 V, low. About 1 nC a pulse: nothing is powered by it.
+// Two hand-held probes touch-gate
 #define TOUCH_POLL_MS 50
 #define TOUCH_STEADY  4  // polls: 200 ms
 static int touch_streak;
 static bool need_lift;
-static sblprobe_result_t saved_sbl_map;
 
+// Staged firmware image (lives in STAGE_OFF..STAGE_OFF+STAGE_SIZE, independent of dump cache)
 static size_t staged_bytes;
 static uint32_t staged_pages;
 static bool staged_wipe_nv;
 static bool staged_fix_ccfg_mac;
+
+// Provision / Repair options
+static bool prov_auto_fix = true;
+static bool prov_force_dump;
+static bool prov_flash_staged;
+static char repair_target_mac[12];  // "", "FCFG1", or 8 hex chars
+static bool repair_enable_sbl = true;
+static bool repair_flash_after;
 
 static uint32_t pages_done_mask;
 static uint32_t pages_done_count;
@@ -101,15 +180,13 @@ static uint32_t total_pages_target;
 static uint32_t current_page;
 static uint32_t slip_count;
 static uint32_t done_seq;
-static bool dump_ready;
-static bool fcfg1_ready;
 
 static char active_mac[9];
-static char backed_up_mac[9];
 static uint32_t active_user_id;
 static uint32_t active_bl_config;
 static uint64_t active_ieee_mac;
-static char status_msg[256] = "Disarmed — select Dump or Flash to arm hands-free probing.";
+static sensor_health_t active_health;
+static char status_msg[256] = "Ready — select One-Shot Provision, or toggle Bench Power.";
 
 static void json_str(char *out, size_t cap, const char *s)
 {
@@ -129,41 +206,471 @@ static void json_str(char *out, size_t cap, const char *s)
     out[n] = 0;
 }
 
-static void free_page_bufs(void)
+static bool is_ascii_hex_mac(const uint8_t *p)
 {
-    page_part_erased = false;
+    for (int i = 0; i < 8; i++) {
+        if (!((p[i] >= '0' && p[i] <= '9') || (p[i] >= 'A' && p[i] <= 'F'))) {
+            return false;
+        }
+    }
+    return memcmp(p, "00000000", 8) != 0;
 }
 
-static bool ensure_page_bufs(void)
+static uint32_t le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint32_t popcount32(uint32_t x)
+{
+    uint32_t c = 0;
+    while (x) {
+        c += x & 1u;
+        x >>= 1;
+    }
+    return c;
+}
+
+static uint8_t classify_sbl_state(uint32_t bl_config)
+{
+    if (bl_config == BL_CONFIG_ENABLE_SBL) {
+        return 1;  // ok
+    }
+    if ((bl_config & BL_CONFIG_ENABLE_SBL) == BL_CONFIG_ENABLE_SBL) {
+        return 2;  // 1->0 program-only possible (no erase)
+    }
+    return 3;  // needs page 31 erase-and-rewrite
+}
+
+// --- Persistent NVS backup history ("ows_st") ---
+
+static void history_load(void)
+{
+    history_count = 0;
+    nvs_handle_t h;
+    if (nvs_open("ows_st", NVS_READONLY, &h) != ESP_OK) {
+        return;
+    }
+    size_t len = sizeof history_entries;
+    if (nvs_get_blob(h, "history", history_entries, &len) == ESP_OK && len % sizeof(backup_entry_t) == 0) {
+        history_count = len / sizeof(backup_entry_t);
+        if (history_count > STATION_HISTORY_MAX) {
+            history_count = STATION_HISTORY_MAX;
+        }
+    }
+    nvs_close(h);
+}
+
+static bool history_save(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("ows_st", NVS_READWRITE, &h) != ESP_OK) {
+        return false;
+    }
+    esp_err_t err = (history_count == 0)
+                        ? nvs_erase_key(h, "history")
+                        : nvs_set_blob(h, "history", history_entries, history_count * sizeof(backup_entry_t));
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        err = ESP_OK;
+    }
+    bool ok = (err == ESP_OK) && (nvs_commit(h) == ESP_OK);
+    nvs_close(h);
+    return ok;
+}
+
+static bool history_contains(uint64_t ieee_mac, const char *mac)
+{
+    bool has_mac = mac && strlen(mac) == 8 && is_ascii_hex_mac((const uint8_t *)mac);
+    for (size_t i = 0; i < history_count; i++) {
+        if (ieee_mac != 0 && history_entries[i].ieee_mac == ieee_mac) {
+            return true;
+        }
+        if (has_mac && history_entries[i].mac[0] != 0 && memcmp(history_entries[i].mac, mac, 8) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void history_record(uint64_t ieee_mac, const char *mac)
+{
+    bool has_mac = mac && strlen(mac) == 8 && is_ascii_hex_mac((const uint8_t *)mac);
+    if (ieee_mac == 0 && !has_mac) {
+        return;
+    }
+    for (size_t i = 0; i < history_count; i++) {
+        bool match_ieee = ieee_mac != 0 && history_entries[i].ieee_mac == ieee_mac;
+        bool match_mac = has_mac && history_entries[i].mac[0] != 0 && memcmp(history_entries[i].mac, mac, 8) == 0;
+        if (match_ieee || match_mac) {
+            bool changed = false;
+            if (ieee_mac != 0 && history_entries[i].ieee_mac != ieee_mac) {
+                history_entries[i].ieee_mac = ieee_mac;
+                changed = true;
+            }
+            if (has_mac && memcmp(history_entries[i].mac, mac, 8) != 0) {
+                memcpy(history_entries[i].mac, mac, 8);
+                changed = true;
+            }
+            if (changed) {
+                history_save();
+            }
+            return;
+        }
+    }
+    if (history_count >= STATION_HISTORY_MAX) {
+        memmove(&history_entries[0], &history_entries[1], (STATION_HISTORY_MAX - 1) * sizeof(backup_entry_t));
+        history_count = STATION_HISTORY_MAX - 1;
+    }
+    backup_entry_t *e = &history_entries[history_count++];
+    memset(e, 0, sizeof *e);
+    e->ieee_mac = ieee_mac;
+    if (has_mac) {
+        memcpy(e->mac, mac, 8);
+    }
+    history_save();
+}
+
+// --- Inactive OTA partition helpers (staging + 64-manifest / 288-page SHA-256 deduplicated CAS pool) ---
+
+static bool ensure_part(void)
 {
     if (!page_part) {
         page_part = esp_ota_get_next_update_partition(NULL);
     }
-    if (!page_part || page_part->size < CJTAG_TOTAL_PAGES * CJTAG_PAGE) {
-        return false;
-    }
-    if (!page_part_erased) {
-        if (esp_partition_erase_range(page_part, 0, CJTAG_TOTAL_PAGES * CJTAG_PAGE) != ESP_OK) {
+    return page_part && page_part->size >= POOL_BASE_OFF + STATION_POOL_SLOTS * POOL_SLOT_SIZE;
+}
+
+static uint32_t manifest_off(int slot)
+{
+    return MANIFEST_BASE_OFF + (uint32_t)slot * MANIFEST_SLOT_SIZE;
+}
+
+static uint32_t pool_off(uint16_t pslot)
+{
+    return POOL_BASE_OFF + (uint32_t)pslot * POOL_SLOT_SIZE;
+}
+
+static bool is_all_ff_page(const uint8_t *p)
+{
+    for (size_t i = 0; i < CJTAG_PAGE; i++) {
+        if (p[i] != 0xFFu) {
             return false;
         }
-        page_part_erased = true;
     }
     return true;
 }
 
-static bool page_read(uint32_t page_idx, uint8_t *out_4k)
+static void sha256_16(const uint8_t *data, size_t len, uint8_t out16[16])
 {
-    return page_part && page_idx < CJTAG_TOTAL_PAGES &&
-           esp_partition_read(page_part, page_idx * CJTAG_PAGE, out_4k, CJTAG_PAGE) == ESP_OK;
+    uint8_t full[32];
+    (void)mbedtls_sha256(data, len, full, 0);
+    memcpy(out16, full, 16);
 }
 
-static bool page_write(uint32_t page_idx, const uint8_t *in_4k)
+static void pool_gc_locked(void)
 {
-    return page_part && page_idx < CJTAG_TOTAL_PAGES &&
-           esp_partition_write(page_part, page_idx * CJTAG_PAGE, in_4k, CJTAG_PAGE) == ESP_OK;
+    bool ref[STATION_POOL_SLOTS] = {0};
+    for (int i = 0; i < (int)STATION_DUMP_SLOTS; i++) {
+        if (!dump_slots[i].valid) {
+            continue;
+        }
+        for (uint32_t p = 0; p < CJTAG_TOTAL_PAGES; p++) {
+            uint16_t ps = dump_slots[i].page_slot[p];
+            if (ps < STATION_POOL_SLOTS) {
+                ref[ps] = true;
+            }
+        }
+    }
+    if (active_dump_slot >= 0) {
+        for (uint32_t p = 0; p < CJTAG_TOTAL_PAGES; p++) {
+            if ((pages_done_mask & (1u << p)) != 0) {
+                uint16_t ps = active_dump_pages[p];
+                if (ps < STATION_POOL_SLOTS) {
+                    ref[ps] = true;
+                }
+            }
+        }
+    }
+    for (uint32_t i = 0; i < STATION_POOL_SLOTS; i++) {
+        if (!ref[i]) {
+            pool_valid[i] = false;
+        }
+    }
 }
 
-// Released: floating, no pull-up, so a probed sensor whose supply the station switches off is never fed through them
+static uint32_t pool_used_count_locked(void)
+{
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < STATION_POOL_SLOTS; i++) {
+        if (pool_valid[i]) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static void dump_slots_scan(void)
+{
+    memset(dump_slots, 0, sizeof dump_slots);
+    memset(pool_valid, 0, sizeof pool_valid);
+    dump_seq_next = 1;
+    if (!ensure_part()) {
+        return;
+    }
+    bool ref[STATION_POOL_SLOTS] = {0};
+    for (int i = 0; i < (int)STATION_DUMP_SLOTS; i++) {
+        dump_manifest_t hdr = {0};
+        uint32_t exp_magic = 0;
+        if (esp_partition_read(page_part, manifest_off(i), &hdr, sizeof hdr) != ESP_OK) {
+            continue;
+        }
+        if (hdr.magic != DUMP_MANIFEST_MAGIC || hdr.version != DUMP_MANIFEST_VER) {
+            continue;
+        }
+        bool ok_refs = true;
+        for (uint32_t p = 0; p < CJTAG_TOTAL_PAGES; p++) {
+            if (hdr.page_slot[p] != POOL_SLOT_BLANK && hdr.page_slot[p] >= STATION_POOL_SLOTS) {
+                ok_refs = false;
+                break;
+            }
+        }
+        if (!ok_refs) {
+            continue;
+        }
+        (void)esp_partition_read(page_part, manifest_off(i) + MANIFEST_EXP_OFF, &exp_magic, sizeof exp_magic);
+        dump_slots[i].valid = true;
+        dump_slots[i].exported = (exp_magic == DUMP_EXPORTED_MAGIC);
+        dump_slots[i].seq = hdr.seq;
+        dump_slots[i].ieee_mac = hdr.ieee_mac;
+        dump_slots[i].user_id = hdr.user_id;
+        dump_slots[i].bl_config = hdr.bl_config;
+        memcpy(dump_slots[i].mac, hdr.mac, 8);
+        dump_slots[i].mac[8] = '\0';
+        memcpy(dump_slots[i].page_slot, hdr.page_slot, sizeof hdr.page_slot);
+        for (uint32_t p = 0; p < CJTAG_TOTAL_PAGES; p++) {
+            if (hdr.page_slot[p] < STATION_POOL_SLOTS) {
+                ref[hdr.page_slot[p]] = true;
+            }
+        }
+        if (hdr.seq >= dump_seq_next) {
+            dump_seq_next = hdr.seq + 1;
+        }
+    }
+    for (uint32_t i = 0; i < STATION_POOL_SLOTS; i++) {
+        if (ref[i] && esp_partition_read(page_part, pool_off((uint16_t)i), pool_cmp_buf, CJTAG_PAGE) == ESP_OK) {
+            sha256_16(pool_cmp_buf, CJTAG_PAGE, pool_hash[i]);
+            pool_valid[i] = true;
+        }
+    }
+}
+
+static int find_dump_slot(uint64_t ieee_mac, const char *mac)
+{
+    int best = -1;
+    uint32_t best_seq = 0;
+    bool has_mac = mac && strlen(mac) == 8;
+    for (int i = 0; i < (int)STATION_DUMP_SLOTS; i++) {
+        if (!dump_slots[i].valid) {
+            continue;
+        }
+        bool match =
+            (ieee_mac != 0 && dump_slots[i].ieee_mac == ieee_mac) || (has_mac && strcmp(dump_slots[i].mac, mac) == 0);
+        if (match && (best < 0 || dump_slots[i].seq > best_seq)) {
+            best = i;
+            best_seq = dump_slots[i].seq;
+        }
+    }
+    return best;
+}
+
+static int latest_dump_slot_locked(void)
+{
+    int best = -1;
+    uint32_t best_seq = 0;
+    for (int i = 0; i < (int)STATION_DUMP_SLOTS; i++) {
+        if (dump_slots[i].valid && (best < 0 || dump_slots[i].seq > best_seq)) {
+            best = i;
+            best_seq = dump_slots[i].seq;
+        }
+    }
+    return best;
+}
+
+static int alloc_dump_slot_locked(uint64_t ieee_mac)
+{
+    if (ieee_mac != 0) {
+        for (int i = 0; i < (int)STATION_DUMP_SLOTS; i++) {
+            if (dump_slots[i].valid && dump_slots[i].ieee_mac == ieee_mac) {
+                return i;
+            }
+        }
+    }
+    for (int i = 0; i < (int)STATION_DUMP_SLOTS; i++) {
+        if (!dump_slots[i].valid) {
+            return i;
+        }
+    }
+    int oldest = -1;
+    uint32_t oldest_seq = 0xFFFFFFFFu;
+    for (int i = 0; i < (int)STATION_DUMP_SLOTS; i++) {
+        if (dump_slots[i].valid && dump_slots[i].exported && dump_slots[i].seq < oldest_seq) {
+            oldest = i;
+            oldest_seq = dump_slots[i].seq;
+        }
+    }
+    return oldest;  // -1 if all 64 manifest slots hold unexported dumps
+}
+
+static bool erase_dump_slot(int slot)
+{
+    if (slot < 0 || slot >= (int)STATION_DUMP_SLOTS || !ensure_part()) {
+        return false;
+    }
+    dump_slots[slot].valid = false;
+    dump_slots[slot].exported = false;
+    for (uint32_t p = 0; p < CJTAG_TOTAL_PAGES; p++) {
+        active_dump_pages[p] = POOL_SLOT_BLANK;
+    }
+    bool ok = esp_partition_erase_range(page_part, manifest_off(slot), MANIFEST_SLOT_SIZE) == ESP_OK;
+    pool_gc_locked();
+    return ok;
+}
+
+static bool pool_store_page_locked(const uint8_t *in_4k, uint16_t *pslot_out)
+{
+    if (!ensure_part()) {
+        return false;
+    }
+    if (is_all_ff_page(in_4k)) {
+        *pslot_out = POOL_SLOT_BLANK;
+        return true;
+    }
+    uint8_t h16[16];
+    sha256_16(in_4k, CJTAG_PAGE, h16);
+    for (uint32_t i = 0; i < STATION_POOL_SLOTS; i++) {
+        if (pool_valid[i] && memcmp(pool_hash[i], h16, 16) == 0) {
+            if (esp_partition_read(page_part, pool_off((uint16_t)i), pool_cmp_buf, CJTAG_PAGE) == ESP_OK &&
+                memcmp(pool_cmp_buf, in_4k, CJTAG_PAGE) == 0) {
+                *pslot_out = (uint16_t)i;
+                return true;  // content-addressed deduplication hit!
+            }
+        }
+    }
+    int free_idx = -1;
+    for (int pass = 0; pass < 2 && free_idx < 0; pass++) {
+        if (pass == 1) {
+            pool_gc_locked();
+        }
+        for (uint32_t i = 0; i < STATION_POOL_SLOTS; i++) {
+            if (!pool_valid[i]) {
+                free_idx = (int)i;
+                break;
+            }
+        }
+    }
+    if (free_idx < 0) {
+        return false;  // page pool full (all 288 sectors referenced)
+    }
+    uint32_t off = pool_off((uint16_t)free_idx);
+    if (esp_partition_erase_range(page_part, off, POOL_SLOT_SIZE) != ESP_OK ||
+        esp_partition_write(page_part, off, in_4k, CJTAG_PAGE) != ESP_OK) {
+        return false;
+    }
+    memcpy(pool_hash[free_idx], h16, 16);
+    pool_valid[free_idx] = true;
+    *pslot_out = (uint16_t)free_idx;
+    return true;
+}
+
+static bool dump_slot_write_page(int slot, uint32_t page_idx, const uint8_t *in_4k)
+{
+    if (slot < 0 || slot >= (int)STATION_DUMP_SLOTS || page_idx >= CJTAG_TOTAL_PAGES) {
+        return false;
+    }
+    xSemaphoreTake(lock, portMAX_DELAY);
+    uint16_t ps = POOL_SLOT_BLANK;
+    bool ok = pool_store_page_locked(in_4k, &ps);
+    if (ok) {
+        active_dump_pages[page_idx] = ps;
+    }
+    xSemaphoreGive(lock);
+    return ok;
+}
+
+static bool dump_slot_commit(int slot, uint64_t ieee_mac, uint32_t user_id, uint32_t bl_config, const char *mac,
+                             const uint8_t *fcfg1_1k, uint8_t flags)
+{
+    if (slot < 0 || slot >= (int)STATION_DUMP_SLOTS || !ensure_part()) {
+        return false;
+    }
+    uint32_t off = manifest_off(slot);
+    if (esp_partition_write(page_part, off + MANIFEST_FCFG1_OFF, fcfg1_1k, CJTAG_FCFG1_SIZE) != ESP_OK) {
+        return false;
+    }
+    dump_manifest_t hdr = {0};
+    hdr.magic = DUMP_MANIFEST_MAGIC;
+    hdr.version = DUMP_MANIFEST_VER;
+    hdr.seq = dump_seq_next++;
+    hdr.ieee_mac = ieee_mac;
+    hdr.user_id = user_id;
+    hdr.bl_config = bl_config;
+    memcpy(hdr.mac, mac, 8);
+    hdr.mac[8] = '\0';
+    hdr.flags = flags;
+    memcpy(hdr.page_slot, active_dump_pages, sizeof hdr.page_slot);
+    if (esp_partition_write(page_part, off, &hdr, sizeof hdr) != ESP_OK) {
+        return false;
+    }
+    dump_slots[slot].valid = true;
+    dump_slots[slot].exported = false;
+    dump_slots[slot].seq = hdr.seq;
+    dump_slots[slot].ieee_mac = ieee_mac;
+    dump_slots[slot].user_id = user_id;
+    dump_slots[slot].bl_config = bl_config;
+    memcpy(dump_slots[slot].mac, hdr.mac, 9);
+    memcpy(dump_slots[slot].page_slot, hdr.page_slot, sizeof hdr.page_slot);
+    return true;
+}
+
+static bool stage_read_page(uint32_t page_idx, uint8_t *out_4k)
+{
+    return page_idx < CJTAG_APP_PAGES && ensure_part() &&
+           esp_partition_read(page_part, STAGE_OFF + page_idx * CJTAG_PAGE, out_4k, CJTAG_PAGE) == ESP_OK;
+}
+
+static bool ensure_stage_erased(void)
+{
+    if (!ensure_part()) {
+        return false;
+    }
+    if (!stage_erased) {
+        if (esp_partition_erase_range(page_part, STAGE_OFF, STAGE_SIZE) != ESP_OK) {
+            return false;
+        }
+        stage_erased = true;
+    }
+    return true;
+}
+
+static void update_health_locked(bool has_ccfg_mac, bool has_p29_mac, bool ccfg_mac_blank, uint32_t bl_config,
+                                 uint64_t ieee_mac, const char *mac)
+{
+    active_health.valid = true;
+    active_health.has_ccfg_mac = has_ccfg_mac;
+    active_health.has_p29_mac = has_p29_mac;
+    active_health.ccfg_mac_blank = ccfg_mac_blank;
+    active_health.sbl_state = classify_sbl_state(bl_config);
+    active_health.in_history = history_contains(ieee_mac, mac);
+    active_health.cached_slot = find_dump_slot(ieee_mac, mac);
+}
+
+static bool sensor_is_backed_up_locked(uint64_t ieee_mac, const char *mac)
+{
+    return history_contains(ieee_mac, mac) || find_dump_slot(ieee_mac, mac) >= 0;
+}
+
+// --- cJTAG GPIO callbacks ---
+
 static void release_cjtag_pins(int pin_a, int pin_b)
 {
     if (pin_a >= 0) {
@@ -301,9 +808,6 @@ static bool sbl_pin_touching(void *ctx, int pad)
 static void release_sbl_pins(bool power_off);
 static void sbl_power(void *ctx, bool on);
 
-// Detect whether a sensor board's VCC decoupling capacitance (~10-22 uF) is wired to cfg_power_pin
-// (GPIO27 on ESP32, GPIO7 on ESP32-S3) rather than left floating / wired to constant 3V3.
-// Must only be called while the sensor is unpowered (sbl_powered == false).
 static bool probe_power_pin(void)
 {
     if (cfg_power_pin < 0 || sbl_powered) {
@@ -323,14 +827,11 @@ static bool probe_power_pin(void)
     return !high;
 }
 
-// Whether to try the two hand-held probes now (see TOUCH_POLL_MS): waits (one poll) otherwise. The sensor unpowered.
 static bool touch_gate(const sblprobe_io_t *io)
 {
     if (sbl_powered || sbl_uart_is_open) {
         release_sbl_pins(true);
     } else {
-        // the supply driven low, not left floating: a sensor whose capacitors still hold charge (the relay powered it
-        // before a switch to the station, bench 2026-11-07) reads high on every pad, as if no probe touched it
         sbl_power(NULL, false);
     }
     power_detected = probe_power_pin();
@@ -363,7 +864,7 @@ static void sbl_power(void *ctx, bool on)
     }
     if (cfg_power_pin >= 0) {
         gpio_set_direction((gpio_num_t)cfg_power_pin, GPIO_MODE_OUTPUT);
-        gpio_set_drive_capability((gpio_num_t)cfg_power_pin, GPIO_DRIVE_CAP_3);  // a sensor's radio bursts
+        gpio_set_drive_capability((gpio_num_t)cfg_power_pin, GPIO_DRIVE_CAP_3);
         gpio_set_level((gpio_num_t)cfg_power_pin, on ? 1 : 0);
     }
 }
@@ -482,32 +983,16 @@ static void release_sbl_pins(bool power_off)
     }
 }
 
-static uint32_t popcount32(uint32_t x)
+static void restore_idle_power(void)
 {
-    uint32_t c = 0;
-    while (x) {
-        c += x & 1u;
-        x >>= 1;
+    if (bench_power) {
+        sbl_power(NULL, true);
+    } else {
+        sbl_power(NULL, false);
     }
-    return c;
 }
 
-static bool is_ascii_hex_mac(const uint8_t *p)
-{
-    for (int i = 0; i < 8; i++) {
-        if (!((p[i] >= '0' && p[i] <= '9') || (p[i] >= 'A' && p[i] <= 'F'))) {
-            return false;
-        }
-    }
-    return memcmp(p, "00000000", 8) != 0;
-}
-
-static uint32_t le32(const uint8_t *p)
-{
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
-__attribute__((format(printf, 1, 2))) static void note(const char *fmt, ...)  // a step, shown as it happens
+__attribute__((format(printf, 1, 2))) static void note(const char *fmt, ...)
 {
     char line[sizeof status_msg];
     va_list ap;
@@ -515,7 +1000,7 @@ __attribute__((format(printf, 1, 2))) static void note(const char *fmt, ...)  //
     vsnprintf(line, sizeof line, fmt, ap);
     va_end(ap);
     xSemaphoreTake(lock, portMAX_DELAY);
-    bool same = !strcmp(status_msg, line);  // a waiting line repeated every poll: logged once
+    bool same = !strcmp(status_msg, line);
     if (state == STATE_ARMED || state == STATE_SLIPPED) {
         memcpy(status_msg, line, sizeof status_msg);
     }
@@ -525,11 +1010,7 @@ __attribute__((format(printf, 1, 2))) static void note(const char *fmt, ...)  //
     }
 }
 
-// Step 1 and 2 of every sensor (the user, 2026-11-06: hands-free, the pins identified first, flash read or written
-// only once they are confirmed): identify (a connect: the pins, and who answers: MAC, IEEE MAC, user ID, CCFG CRC),
-// then confirm (the pins released, 100 ms, a second connect from scratch that must find the same chip on the same
-// pins). A bouncing probe, a half-made contact or a second sensor never gets to a read or a write.
-// pin_a is tried as TCKC first, then (both) the other way round.
+// Probe and confirm cJTAG pins (two consecutive connects 100 ms apart must match MAC/IEEE/UID/CRC)
 static bool probe_with_polarity(cjtag_t *cj, esp_pin_ctx_t *pctx, int pin_a, int pin_b, bool both)
 {
     if (pin_a < 0 || pin_b < 0) {
@@ -570,6 +1051,88 @@ static bool probe_with_polarity(cjtag_t *cj, esp_pin_ctx_t *pctx, int pin_a, int
     return false;
 }
 
+// Helper: dump all 32 pages + FCFG1 over cJTAG into active_dump_slot (resumable on slip)
+static bool cjtag_do_dump(cjtag_t *cj, int slot, char *nv_diag, size_t nv_diag_cap)
+{
+    nv_diag[0] = '\0';
+    if (!cjtag_dump_fcfg1(cj, fcfg1_buf)) {
+        return false;
+    }
+    uint8_t flags = cj->has_ccfg_mac ? 1u : 0u;
+    for (uint32_t p = 0; p < CJTAG_TOTAL_PAGES; p++) {
+        if (state != STATE_RUNNING) {
+            return false;
+        }
+        if ((pages_done_mask & (1u << p)) != 0) {
+            continue;
+        }
+        current_page = p;
+        bool ok = cjtag_dump_page(cj, p, scratch_page);
+        if (!ok && p == CJTAG_NV_PAGE_IDX && strncmp(cj->error, "page read mismatch", 18) == 0) {
+            const char *detail = strchr(cj->error, '(');
+            snprintf(nv_diag, nv_diag_cap, " [NV p30 unstable %s]", detail ? detail : "mismatch");
+            ESP_LOGW(TAG, "Page 30 NV mismatch on %s: %s (keeping pass 1)", active_mac, cj->error);
+            flags |= 2u;
+            ok = true;
+        }
+        if (!ok || !dump_slot_write_page(slot, p, scratch_page)) {
+            return false;
+        }
+        xSemaphoreTake(lock, portMAX_DELAY);
+        pages_done_mask |= (1u << p);
+        pages_done_count = popcount32(pages_done_mask);
+        snprintf(status_msg, sizeof status_msg, "Dumping %s: page %" PRIu32 " / 32 verified", active_mac,
+                 pages_done_count);
+        xSemaphoreGive(lock);
+        ESP_LOGI(TAG, "%s", status_msg);
+        vTaskDelay(1);
+    }
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool committed = dump_slot_commit(slot, cj->ieee_mac, cj->user_id, cj->bl_config, cj->mac, fcfg1_buf, flags);
+    if (committed) {
+        active_dump_slot = -1;
+        active_dump_erased = false;
+        update_health_locked(cj->has_ccfg_mac, cj->has_p29_mac, cj->ccfg_mac_blank, cj->bl_config, cj->ieee_mac,
+                             cj->mac);
+    }
+    xSemaphoreGive(lock);
+    return committed;
+}
+
+// Helper: flash staged pages 0..staged_pages-1 (+ optional NV wipe) over cJTAG (resumable on slip)
+static bool cjtag_do_flash(cjtag_t *cj, uint32_t target_pages)
+{
+    for (uint32_t p = 0; p < target_pages; p++) {
+        if (state != STATE_RUNNING) {
+            return false;
+        }
+        if ((pages_done_mask & (1u << p)) != 0) {
+            continue;
+        }
+        uint32_t page_idx = (p == staged_pages) ? CJTAG_NV_PAGE_IDX : p;
+        current_page = page_idx;
+        bool allow_nv = (page_idx == CJTAG_NV_PAGE_IDX);
+        if (allow_nv) {
+            memset(scratch_page, 0xFF, CJTAG_PAGE);
+        } else if (!stage_read_page(page_idx, scratch_page)) {
+            snprintf(cj->error, sizeof cj->error, "failed to read staged page %" PRIu32, page_idx);
+            return false;
+        }
+        if (!cjtag_flash_page(cj, page_idx, scratch_page, allow_nv)) {
+            return false;
+        }
+        xSemaphoreTake(lock, portMAX_DELAY);
+        pages_done_mask |= (1u << p);
+        pages_done_count = popcount32(pages_done_mask);
+        snprintf(status_msg, sizeof status_msg, "Flashing %s: page %" PRIu32 " / %" PRIu32 " verified", active_mac,
+                 pages_done_count, target_pages);
+        xSemaphoreGive(lock);
+        ESP_LOGI(TAG, "%s", status_msg);
+        vTaskDelay(1);
+    }
+    return true;
+}
+
 static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a, int pin_b)
 {
     xSemaphoreTake(lock, portMAX_DELAY);
@@ -580,9 +1143,9 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
         return;
     }
 
-    // If resuming from a slip, ensure the user re-touched the same sensor MAC
-    if (state == STATE_SLIPPED && active_mac[0] != '\0' && strcmp(active_mac, cj->mac) != 0) {
-        snprintf(status_msg, sizeof status_msg, "Sensor MAC changed (%s != %s) — re-touch %s or re-arm", cj->mac,
+    // Resuming from slip: ensure same physical sensor (check IEEE MAC first, fallback to MAC)
+    if (state == STATE_SLIPPED && active_ieee_mac != 0 && active_ieee_mac != cj->ieee_mac) {
+        snprintf(status_msg, sizeof status_msg, "Sensor changed (%s != %s) — re-touch %s or Disarm", cj->mac,
                  active_mac, active_mac);
         xSemaphoreGive(lock);
         cjtag_release_and_reset(cj);
@@ -591,6 +1154,12 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
         return;
     }
 
+    // Record identification & health
+    identified = true;
+    id_transport = 1;
+    id_tck = pctx->tck_pin;
+    id_tms = pctx->tms_pin;
+    memcpy(id_mac, cj->mac, sizeof id_mac);
     active_transport = 1;
     active_tck = pctx->tck_pin;
     active_tms = pctx->tms_pin;
@@ -598,119 +1167,219 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
     active_user_id = cj->user_id;
     active_bl_config = cj->bl_config;
     active_ieee_mac = cj->ieee_mac;
+    update_health_locked(cj->has_ccfg_mac, cj->has_p29_mac, cj->ccfg_mac_blank, cj->bl_config, cj->ieee_mac, cj->mac);
 
-    if ((mode == CJTAG_MODE_FLASH || mode == CJTAG_MODE_ENABLE_SBL) && strcmp(backed_up_mac, cj->mac) != 0) {
+    bool backed_up = sensor_is_backed_up_locked(cj->ieee_mac, cj->mac);
+    cjtag_mode_t cur_mode = mode;
+
+    // Legacy 2-step Flash / Enable SBL still enforce backup rule
+    if ((cur_mode == CJTAG_MODE_FLASH || cur_mode == CJTAG_MODE_ENABLE_SBL) && !backed_up) {
         state = STATE_ERROR;
         snprintf(status_msg, sizeof status_msg,
-                 "Refused: dump & download %s's stock flash first before %s (CLAUDE.md backup rule)", cj->mac,
-                 mode == CJTAG_MODE_ENABLE_SBL ? "modifying page 31" : "flashing");
+                 "Refused: dump %s first (or use One-Shot Provision to auto-dump & flash)", cj->mac);
         xSemaphoreGive(lock);
         cjtag_release_and_reset(cj);
         release_cjtag_pins(pin_a, pin_b);
+        restore_idle_power();
         return;
     }
 
-    if (mode == CJTAG_MODE_FLASH && !cj->has_ccfg_mac) {
-        if (!staged_fix_ccfg_mac || !ensure_page_bufs() || cjtag_fill_ccfg_mac(cj, cj->mac, scratch_page) < 0) {
-            state = STATE_ERROR;
-            snprintf(status_msg, sizeof status_msg,
-                     staged_fix_ccfg_mac ? "Failed to write page-29 MAC %s to CCFG: %s"
-                                         : "Refused: sensor %s has no factory MAC in CCFG (page 31)",
-                     cj->mac, cj->error);
-            xSemaphoreGive(lock);
-            cjtag_release_and_reset(cj);
-            release_cjtag_pins(pin_a, pin_b);
-            return;
+    // Determine whether we need to dump in this session
+    bool need_dump = (cur_mode == CJTAG_MODE_DUMP) ||
+                     (cur_mode == CJTAG_MODE_PROVISION && (!backed_up || prov_force_dump)) ||
+                     (cur_mode == CJTAG_MODE_REPAIR && !backed_up);
+    if (state == STATE_SLIPPED && run_phase != PHASE_DUMP && run_phase != PHASE_NONE) {
+        need_dump = false;  // dump already finished before the slip
+    }
+
+    int slot = -1;
+    if (need_dump) {
+        if (state == STATE_SLIPPED && active_dump_slot >= 0 && active_dump_erased) {
+            slot = active_dump_slot;
+        } else {
+            slot = alloc_dump_slot_locked(cj->ieee_mac);
+            if (slot < 0) {
+                state = STATE_ERROR;
+                snprintf(status_msg, sizeof status_msg,
+                         "All %u dump cache slots hold unexported backups — export & clear them first",
+                         (unsigned)STATION_DUMP_SLOTS);
+                xSemaphoreGive(lock);
+                cjtag_release_and_reset(cj);
+                release_cjtag_pins(pin_a, pin_b);
+                restore_idle_power();
+                return;
+            }
+            if (!erase_dump_slot(slot)) {
+                state = STATE_ERROR;
+                snprintf(status_msg, sizeof status_msg, "failed to erase dump cache slot %d", slot);
+                xSemaphoreGive(lock);
+                cjtag_release_and_reset(cj);
+                release_cjtag_pins(pin_a, pin_b);
+                restore_idle_power();
+                return;
+            }
+            active_dump_slot = slot;
+            active_dump_erased = true;
+            pages_done_mask = 0;
+            pages_done_count = 0;
+            total_pages_target = CJTAG_TOTAL_PAGES;
         }
-        ESP_LOGI(TAG, "Wrote page-29 MAC %s to CCFG (0x1FFCC)", cj->mac);
-    }
-
-    if (!ensure_page_bufs()) {
-        state = STATE_ERROR;
-        snprintf(status_msg, sizeof status_msg, "out of memory allocating 128 KB page buffers");
-        xSemaphoreGive(lock);
-        cjtag_release_and_reset(cj);
-        release_cjtag_pins(pin_a, pin_b);
-        return;
+        run_phase = PHASE_DUMP;
     }
 
     state = STATE_RUNNING;
     task_busy = true;
-    snprintf(status_msg, sizeof status_msg, "Locked %s (TCKC=GPIO%d, TMSC=GPIO%d) — %s…", active_mac, active_tck,
+    snprintf(status_msg, sizeof status_msg, "Locked %s (cJTAG TCKC=GPIO%d, TMSC=GPIO%d) — %s…", active_mac, active_tck,
              active_tms,
-             mode == CJTAG_MODE_DUMP         ? "dumping"
-             : mode == CJTAG_MODE_ENABLE_SBL ? "enabling SBL (BL_CONFIG -> 0xC5FE01C5)"
-                                             : "flashing");
+             need_dump                           ? "dumping"
+             : cur_mode == CJTAG_MODE_ENABLE_SBL ? "enabling SBL"
+             : cur_mode == CJTAG_MODE_REPAIR     ? "repairing CCFG"
+                                                 : "flashing");
     xSemaphoreGive(lock);
     ESP_LOGI(TAG, "%s", status_msg);
 
     bool slipped = false;
-    int bl_res = 0;
     char nv_diag[64] = "";
-    if (mode == CJTAG_MODE_DUMP) {
-        if (!cjtag_dump_fcfg1(cj, fcfg1_buf)) {
+    char summary[200] = "";
+    size_t s_len = 0;
+
+    // --- Phase 1: Dump (if needed) ---
+    if (need_dump) {
+        if (!cjtag_do_dump(cj, slot, nv_diag, sizeof nv_diag)) {
             slipped = true;
+        } else {
+            s_len +=
+                (size_t)snprintf(summary + s_len, sizeof summary - s_len, "dumped to slot #%d%s", slot + 1, nv_diag);
         }
-        for (uint32_t p = 0; !slipped && p < CJTAG_TOTAL_PAGES; p++) {
-            if (state != STATE_RUNNING) {
-                break;
+    } else if (cur_mode == CJTAG_MODE_PROVISION || cur_mode == CJTAG_MODE_REPAIR) {
+        s_len += (size_t)snprintf(summary + s_len, sizeof summary - s_len, "backup skipped (known)");
+    }
+
+    // --- Phase 2: Repair / Auto-Fix ---
+    bool blocked_for_repair = false;
+    if (!slipped && state == STATE_RUNNING) {
+        if (cur_mode == CJTAG_MODE_ENABLE_SBL) {
+            run_phase = PHASE_REPAIR;
+            current_page = CJTAG_CCFG_PAGE_IDX;
+            int r = cjtag_set_backdoor_any(cj, 1, false, scratch_page);
+            if (r < 0) {
+                xSemaphoreTake(lock, portMAX_DELAY);
+                task_busy = false;
+                state = STATE_ERROR;
+                snprintf(status_msg, sizeof status_msg, "Enable SBL failed for %s: %s", active_mac, cj->error);
+                xSemaphoreGive(lock);
+                cjtag_release_and_reset(cj);
+                release_cjtag_pins(pin_a, pin_b);
+                restore_idle_power();
+                return;
             }
-            if ((pages_done_mask & (1u << p)) != 0) {
-                continue;
-            }
-            current_page = p;
-            bool ok = cjtag_dump_page(cj, p, scratch_page);
-            if (!ok && p == CJTAG_NV_PAGE_IDX && strncmp(cj->error, "page read mismatch", 18) == 0) {
-                const char *detail = strchr(cj->error, '(');
-                snprintf(nv_diag, sizeof nv_diag, " [NV p30 unstable %s]", detail ? detail : "mismatch");
-                ESP_LOGW(TAG, "Page 30 NV mismatch on %s: %s (keeping pass 1)", active_mac, cj->error);
-                ok = true;
-            }
-            if (!ok || !page_write(p, scratch_page)) {
-                slipped = true;
-                break;
-            }
-            xSemaphoreTake(lock, portMAX_DELAY);
-            pages_done_mask |= (1u << p);
-            pages_done_count = popcount32(pages_done_mask);
-            snprintf(status_msg, sizeof status_msg, "Dumping %s: page %" PRIu32 " / 32 verified", active_mac,
-                     pages_done_count);
-            xSemaphoreGive(lock);
-            ESP_LOGI(TAG, "%s", status_msg);
-            vTaskDelay(1);
-        }
-    } else if (mode == CJTAG_MODE_FLASH) {
-        for (uint32_t p = 0; p < total_pages_target; p++) {
-            if (state != STATE_RUNNING) {
-                break;
-            }
-            if ((pages_done_mask & (1u << p)) != 0) {
-                continue;
-            }
-            uint32_t page_idx = (p == staged_pages) ? CJTAG_NV_PAGE_IDX : p;
-            current_page = page_idx;
-            bool allow_nv = (page_idx == CJTAG_NV_PAGE_IDX);
-            if (!page_read(page_idx, scratch_page) || !cjtag_flash_page(cj, page_idx, scratch_page, allow_nv)) {
-                slipped = true;
-                break;
-            }
-            xSemaphoreTake(lock, portMAX_DELAY);
-            pages_done_mask |= (1u << p);
-            pages_done_count = popcount32(pages_done_mask);
-            snprintf(status_msg, sizeof status_msg, "Flashing %s: page %" PRIu32 " / %" PRIu32 " verified", active_mac,
-                     pages_done_count, total_pages_target);
-            xSemaphoreGive(lock);
-            ESP_LOGI(TAG, "%s", status_msg);
-            vTaskDelay(1);
-        }
-    } else if (mode == CJTAG_MODE_ENABLE_SBL) {
-        current_page = CJTAG_CCFG_PAGE_IDX;
-        bl_res = cjtag_set_backdoor_any(cj, 1, false, scratch_page);
-        if (bl_res >= 0) {
             xSemaphoreTake(lock, portMAX_DELAY);
             active_bl_config = cj->bl_config;
             pages_done_count = 1;
+            update_health_locked(cj->has_ccfg_mac, cj->has_p29_mac, cj->ccfg_mac_blank, cj->bl_config, cj->ieee_mac,
+                                 cj->mac);
             xSemaphoreGive(lock);
+            s_len += (size_t)snprintf(summary + s_len, sizeof summary - s_len, "%s",
+                                      r == 0 ? "SBL already enabled (0xC5FE01C5)" : "SBL enabled (0xC5FE01C5)");
+        } else if (cur_mode == CJTAG_MODE_REPAIR) {
+            run_phase = PHASE_REPAIR;
+            current_page = CJTAG_CCFG_PAGE_IDX;
+            char resolved_mac[9] = "";
+            const char *use_mac = NULL;
+            if (strcmp(repair_target_mac, "FCFG1") == 0) {
+                snprintf(resolved_mac, sizeof resolved_mac, "%08X", (unsigned)(cj->ieee_mac & 0xFFFFFFFFu));
+                use_mac = resolved_mac;
+            } else if (strlen(repair_target_mac) == 8) {
+                use_mac = repair_target_mac;
+            } else if (!cj->has_ccfg_mac && cj->has_p29_mac) {
+                use_mac = cj->mac;
+            }
+            int r = cjtag_repair_ccfg(cj, use_mac, repair_enable_sbl, scratch_page);
+            if (r < 0) {
+                xSemaphoreTake(lock, portMAX_DELAY);
+                task_busy = false;
+                state = STATE_ERROR;
+                snprintf(status_msg, sizeof status_msg, "CCFG repair failed for %s: %s", active_mac, cj->error);
+                xSemaphoreGive(lock);
+                cjtag_release_and_reset(cj);
+                release_cjtag_pins(pin_a, pin_b);
+                restore_idle_power();
+                return;
+            }
+            xSemaphoreTake(lock, portMAX_DELAY);
+            memcpy(active_mac, cj->mac, sizeof active_mac);
+            memcpy(id_mac, cj->mac, sizeof id_mac);
+            active_bl_config = cj->bl_config;
+            update_health_locked(cj->has_ccfg_mac, cj->has_p29_mac, cj->ccfg_mac_blank, cj->bl_config, cj->ieee_mac,
+                                 cj->mac);
+            xSemaphoreGive(lock);
+            s_len += (size_t)snprintf(summary + s_len, sizeof summary - s_len, "%s%s", s_len ? "; " : "",
+                                      r == 0 ? "CCFG already OK" : "CCFG repaired & verified");
+        } else if (cur_mode == CJTAG_MODE_PROVISION && prov_auto_fix) {
+            // Zero-risk program-only fixes (no sector erase):
+            // 1) Fill blank CCFG MAC from page 29
+            if (!cj->has_ccfg_mac && cj->has_p29_mac && cj->ccfg_mac_blank) {
+                if (cjtag_fill_ccfg_mac(cj, cj->mac, scratch_page) >= 0) {
+                    s_len += (size_t)snprintf(summary + s_len, sizeof summary - s_len, "%sCCFG MAC filled from p29",
+                                              s_len ? "; " : "");
+                }
+            }
+            // 2) Enable SBL if only 1->0 bit transitions are needed
+            if (classify_sbl_state(cj->bl_config) == 2) {
+                if (cjtag_set_backdoor_any(cj, 1, false, scratch_page) > 0) {
+                    s_len += (size_t)snprintf(summary + s_len, sizeof summary - s_len, "%sSBL enabled (no erase)",
+                                              s_len ? "; " : "");
+                }
+            }
+            xSemaphoreTake(lock, portMAX_DELAY);
+            active_bl_config = cj->bl_config;
+            update_health_locked(cj->has_ccfg_mac, cj->has_p29_mac, cj->ccfg_mac_blank, cj->bl_config, cj->ieee_mac,
+                                 cj->mac);
+            xSemaphoreGive(lock);
+        } else if (cur_mode == CJTAG_MODE_FLASH && !cj->has_ccfg_mac) {
+            if (!staged_fix_ccfg_mac || cjtag_fill_ccfg_mac(cj, cj->mac, scratch_page) < 0) {
+                xSemaphoreTake(lock, portMAX_DELAY);
+                task_busy = false;
+                state = STATE_ERROR;
+                snprintf(status_msg, sizeof status_msg,
+                         staged_fix_ccfg_mac ? "Failed to write page-29 MAC %s to CCFG: %s"
+                                             : "Refused: sensor %s has no factory MAC in CCFG — use One-Click Repair",
+                         cj->mac, cj->error);
+                xSemaphoreGive(lock);
+                cjtag_release_and_reset(cj);
+                release_cjtag_pins(pin_a, pin_b);
+                restore_idle_power();
+                return;
+            }
+        }
+    }
+
+    // --- Phase 3: Flash Staged Image (if requested) ---
+    bool want_flash = (cur_mode == CJTAG_MODE_FLASH) ||
+                      (cur_mode == CJTAG_MODE_PROVISION && prov_flash_staged && staged_pages > 0) ||
+                      (cur_mode == CJTAG_MODE_REPAIR && repair_flash_after && staged_pages > 0);
+    if (!slipped && state == STATE_RUNNING && want_flash) {
+        if (!cj->has_ccfg_mac) {
+            blocked_for_repair = true;
+            s_len += (size_t)snprintf(summary + s_len, sizeof summary - s_len,
+                                      "%sCCFG MAC missing/corrupt — use One-Click Repair before flashing",
+                                      s_len ? "; " : "");
+        } else {
+            uint32_t target = staged_pages + (staged_wipe_nv ? 1u : 0u);
+            xSemaphoreTake(lock, portMAX_DELAY);
+            if (run_phase != PHASE_FLASH) {
+                run_phase = PHASE_FLASH;
+                pages_done_mask = 0;
+                pages_done_count = 0;
+                total_pages_target = target;
+            }
+            xSemaphoreGive(lock);
+            if (!cjtag_do_flash(cj, target)) {
+                slipped = true;
+            } else {
+                s_len += (size_t)snprintf(summary + s_len, sizeof summary - s_len, "%sflashed %" PRIu32 " pages%s",
+                                          s_len ? "; " : "", target, staged_wipe_nv ? " (+NV wipe)" : "");
+            }
         }
     }
 
@@ -721,6 +1390,7 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
     task_busy = false;
     if (state != STATE_RUNNING) {
         xSemaphoreGive(lock);
+        restore_idle_power();
         return;
     }
 
@@ -736,35 +1406,13 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
         return;
     }
 
-    if (mode == CJTAG_MODE_ENABLE_SBL) {
-        if (bl_res < 0) {
-            state = STATE_ERROR;
-            snprintf(status_msg, sizeof status_msg, "Enable SBL failed for %s: %s", active_mac, cj->error);
-            xSemaphoreGive(lock);
-            ESP_LOGE(TAG, "%s", status_msg);
-            return;
-        }
-        snprintf(status_msg, sizeof status_msg,
-                 bl_res == 0 ? "SBL already enabled on %s (BL_CONFIG 0x%08" PRIX32 ", DIO1 low). Lift probes!"
-                             : "SBL enabled on %s (BL_CONFIG 0x%08" PRIX32
-                               ", DIO1 low, page 31 verified). Lift probes!",
-                 active_mac, active_bl_config);
-    } else if (mode == CJTAG_MODE_DUMP) {
-        dump_ready = true;
-        fcfg1_ready = true;
-        snprintf(status_msg, sizeof status_msg, "Dump complete for %s (128 KB + 1 KB%s). Lift probes!", active_mac,
-                 nv_diag[0] ? nv_diag : " verified");
-    } else {
-        staged_bytes = 0;
-        staged_pages = 0;
-        free_page_bufs();
-        snprintf(status_msg, sizeof status_msg,
-                 "Flash complete for %s (%" PRIu32 " pages verified, page 31 intact). Lift probes!", active_mac,
-                 pages_done_count);
-    }
+    run_phase = PHASE_NONE;
     done_seq++;
     state = STATE_DONE;
+    snprintf(status_msg, sizeof status_msg, "%s: %s. Lift probes!%s", active_mac, summary[0] ? summary : "done",
+             blocked_for_repair ? " (Repair needed)" : "");
     xSemaphoreGive(lock);
+    restore_idle_power();
     ESP_LOGI(TAG, "%s", status_msg);
 }
 
@@ -783,22 +1431,18 @@ static bool sbl_dump_fcfg1(sbl_t *sbl, uint8_t *out_1k)
     return true;
 }
 
-// A lost contact during an SBL dump or flash (lock held): slipped, resumed hands-free when the same sensor is back
-// (a dump from the page it stopped at, a flash from the start); at the 10th of a run, an error, so a fault that is not a
-// slip does not retry forever.
 static void sbl_slipped(const char *where, const char *why)
 {
     slip_count++;
     if (slip_count >= 10) {
         state = STATE_ERROR;
-        snprintf(status_msg, sizeof status_msg, "SBL %s failed %" PRIu32 " times at %s: %s",
-                 mode == CJTAG_MODE_DUMP ? "dump" : "flash", slip_count, where, why);
+        snprintf(status_msg, sizeof status_msg, "SBL failed %" PRIu32 " times at %s: %s", slip_count, where, why);
         return;
     }
     state = STATE_SLIPPED;
     snprintf(status_msg, sizeof status_msg,
-             "Contact lost at %s (%s): put the sensor back on the pads to resume (%" PRIu32 "/%" PRIu32 " done)", where,
-             why, pages_done_count, total_pages_target);
+             "Contact lost at %s (%s): put the probes back to resume (%" PRIu32 "/%" PRIu32 " done)", where, why,
+             pages_done_count, total_pages_target);
 }
 
 static void run_sbl_session(const sblprobe_result_t *map)
@@ -814,19 +1458,20 @@ static void run_sbl_session(const sblprobe_result_t *map)
     sbl.chip_id = map->chip_id;
 
     xSemaphoreTake(lock, portMAX_DELAY);
-    if ((state != STATE_ARMED && state != STATE_SLIPPED) || !ensure_page_bufs()) {
+    if ((state != STATE_ARMED && state != STATE_SLIPPED) || !ensure_part()) {
         if (state == STATE_ARMED || state == STATE_SLIPPED) {
             state = STATE_ERROR;
-            snprintf(status_msg, sizeof status_msg, "out of memory allocating 128 KB page buffers");
+            snprintf(status_msg, sizeof status_msg, "staging/cache partition unavailable");
         }
         xSemaphoreGive(lock);
         release_sbl_pins(true);
+        restore_idle_power();
         return;
     }
     task_busy = true;
     xSemaphoreGive(lock);
 
-    // Read FCFG1 USER_ID (0x50001294) and 64-bit IEEE MAC (0x500012F0) + Page 31 (CCFG, read twice and compared)
+    // Read FCFG1 USER_ID + IEEE MAC + Page 31 (double-read)
     uint8_t id_buf[12] = {0};
     uint8_t *p31 = scratch_page;
     if (!sbl_read_memory(&sbl, 0x50001294u, id_buf, 4) || !sbl_read_memory(&sbl, 0x500012F0u, id_buf + 4, 8) ||
@@ -856,20 +1501,16 @@ static void run_sbl_session(const sblprobe_result_t *map)
             break;
         }
     }
+    uint8_t p29_mac[8] = {0};
+    has_p29_mac = sbl_read_memory(&sbl, 0x0001D000u, p29_mac, sizeof p29_mac) && is_ascii_hex_mac(p29_mac);
     char found_mac[9] = {0};
     if (is_ascii_hex_mac(ccfg_mac)) {
         memcpy(found_mac, ccfg_mac, 8);
-        found_mac[8] = '\0';
         has_ccfg_mac = true;
+    } else if (has_p29_mac) {
+        memcpy(found_mac, p29_mac, 8);
     } else {
-        uint8_t p29_mac[8] = {0};
-        if (sbl_read_memory(&sbl, 0x0001D000u, p29_mac, sizeof p29_mac) && is_ascii_hex_mac(p29_mac)) {
-            memcpy(found_mac, p29_mac, 8);
-            found_mac[8] = '\0';
-            has_p29_mac = true;
-        } else {
-            snprintf(found_mac, sizeof found_mac, "%08X", (unsigned)mac_lo);
-        }
+        snprintf(found_mac, sizeof found_mac, "%08X", (unsigned)mac_lo);
     }
 
     xSemaphoreTake(lock, portMAX_DELAY);
@@ -877,76 +1518,125 @@ static void run_sbl_session(const sblprobe_result_t *map)
         task_busy = false;
         xSemaphoreGive(lock);
         release_sbl_pins(true);
+        restore_idle_power();
         return;
     }
 
-    // resuming after a slip: only the same sensor (hands-free: the operator put it back)
-    if (state == STATE_SLIPPED && active_mac[0] != '\0' && strcmp(active_mac, found_mac) != 0) {
+    if (state == STATE_SLIPPED && active_ieee_mac != 0 && active_ieee_mac != ieee_mac) {
         task_busy = false;
-        snprintf(status_msg, sizeof status_msg, "Another sensor (%s, not %s): put %s back on the pads, or Disarm",
-                 found_mac, active_mac, active_mac);
+        snprintf(status_msg, sizeof status_msg, "Another sensor (%s, not %s): put %s back, or Disarm", found_mac,
+                 active_mac, active_mac);
         xSemaphoreGive(lock);
         release_sbl_pins(true);
         vTaskDelay(pdMS_TO_TICKS(500));
         return;
     }
-    if (mode == CJTAG_MODE_FLASH) {  // a flash starts over after a slip (the bootloader writes it as one stream)
-        pages_done_mask = 0;
-        pages_done_count = 0;
-    }
+
+    identified = true;
+    id_transport = 2;
+    id_pads = 2;
+    saved_sbl_map = *map;
+    have_sbl_map = true;
+    memcpy(id_mac, found_mac, sizeof id_mac);
     active_transport = 2;
     memcpy(active_mac, found_mac, sizeof active_mac);
     active_user_id = user_id;
     active_bl_config = bl_config;
     active_ieee_mac = ieee_mac;
+    update_health_locked(has_ccfg_mac, has_p29_mac, ccfg_mac_blank, bl_config, ieee_mac, found_mac);
 
-    if (mode == CJTAG_MODE_FLASH && strcmp(backed_up_mac, found_mac) != 0) {
+    bool backed_up = sensor_is_backed_up_locked(ieee_mac, found_mac);
+    cjtag_mode_t cur_mode = mode;
+
+    if (cur_mode == CJTAG_MODE_FLASH && !backed_up) {
         task_busy = false;
         state = STATE_ERROR;
         snprintf(status_msg, sizeof status_msg,
-                 "Refused: dump & download %s's stock flash first before flashing (CLAUDE.md backup rule)", found_mac);
+                 "Refused: dump %s first (or use One-Shot Provision to auto-dump & flash)", found_mac);
         xSemaphoreGive(lock);
         release_sbl_pins(true);
+        restore_idle_power();
         return;
     }
 
-    if (mode == CJTAG_MODE_FLASH && !has_ccfg_mac) {
-        if (!staged_fix_ccfg_mac || !has_p29_mac || !ccfg_mac_blank || !sbl_write_ccfg_mac(&sbl, found_mac)) {
-            task_busy = false;
-            state = STATE_ERROR;
-            snprintf(status_msg, sizeof status_msg,
-                     staged_fix_ccfg_mac ? "Failed to write page-29 MAC %s to CCFG: %s"
-                                         : "Refused: sensor %s has no factory MAC in CCFG (page 31)",
-                     found_mac, sbl.error);
-            xSemaphoreGive(lock);
-            release_sbl_pins(true);
-            return;
+    bool need_dump =
+        (cur_mode == CJTAG_MODE_DUMP) || (cur_mode == CJTAG_MODE_PROVISION && (!backed_up || prov_force_dump));
+    if (state == STATE_SLIPPED && run_phase != PHASE_DUMP && run_phase != PHASE_NONE) {
+        need_dump = false;
+    }
+
+    int slot = -1;
+    if (need_dump) {
+        if (state == STATE_SLIPPED && active_dump_slot >= 0 && active_dump_erased) {
+            slot = active_dump_slot;
+        } else {
+            slot = alloc_dump_slot_locked(ieee_mac);
+            if (slot < 0) {
+                task_busy = false;
+                state = STATE_ERROR;
+                snprintf(status_msg, sizeof status_msg,
+                         "All %u dump cache slots hold unexported backups — export & clear them first",
+                         (unsigned)STATION_DUMP_SLOTS);
+                xSemaphoreGive(lock);
+                release_sbl_pins(true);
+                restore_idle_power();
+                return;
+            }
+            if (!erase_dump_slot(slot)) {
+                task_busy = false;
+                state = STATE_ERROR;
+                snprintf(status_msg, sizeof status_msg, "failed to erase dump cache slot %d", slot);
+                xSemaphoreGive(lock);
+                release_sbl_pins(true);
+                restore_idle_power();
+                return;
+            }
+            active_dump_slot = slot;
+            active_dump_erased = true;
+            pages_done_mask = 0;
+            pages_done_count = 0;
+            total_pages_target = CJTAG_TOTAL_PAGES;
         }
-        ESP_LOGI(TAG, "Wrote page-29 MAC %s to CCFG (0x1FFCC)", found_mac);
+        run_phase = PHASE_DUMP;
     }
 
     state = STATE_RUNNING;
-    snprintf(status_msg, sizeof status_msg,
-             "Locked %s over SBL (R=pad %d/GPIO%d, T=pad %d/GPIO%d, BD=pad %d/GPIO%d, chip 0x%08" PRIX32 ") — %s…",
-             active_mac, map->r_pad, cfg_sbl_pins[map->r_pad], map->t_pad, cfg_sbl_pins[map->t_pad], map->backdoor_pad,
-             cfg_sbl_pins[map->backdoor_pad], map->chip_id, mode == CJTAG_MODE_DUMP ? "dumping" : "flashing");
+    snprintf(status_msg, sizeof status_msg, "Locked %s over SBL (R=GPIO%d, T=GPIO%d) — %s…", active_mac,
+             cfg_sbl_pins[map->r_pad], cfg_sbl_pins[map->t_pad], need_dump ? "dumping" : "flashing");
     xSemaphoreGive(lock);
     ESP_LOGI(TAG, "%s", status_msg);
 
     bool ok = true;
-    if (mode == CJTAG_MODE_DUMP) {
-        if (!page_write(CJTAG_CCFG_PAGE_IDX, scratch_page) || !sbl_dump_fcfg1(&sbl, fcfg1_buf)) {
+    char summary[200] = "";
+    size_t s_len = 0;
+    bool blocked_for_repair = false;
+
+    // --- Phase 1: Dump ---
+    if (need_dump) {
+        // Save page 31 (already in scratch_page) + FCFG1
+        if ((pages_done_mask & (1u << CJTAG_CCFG_PAGE_IDX)) == 0) {
+            if (!dump_slot_write_page(slot, CJTAG_CCFG_PAGE_IDX, scratch_page)) {
+                ok = false;
+            } else {
+                xSemaphoreTake(lock, portMAX_DELAY);
+                pages_done_mask |= (1u << CJTAG_CCFG_PAGE_IDX);
+                pages_done_count = popcount32(pages_done_mask);
+                xSemaphoreGive(lock);
+            }
+        }
+        if (ok && !sbl_dump_fcfg1(&sbl, fcfg1_buf)) {
             ok = false;
         }
         for (uint32_t p = 0; ok && p < CJTAG_TOTAL_PAGES; p++) {
             if (state != STATE_RUNNING) {
+                ok = false;
                 break;
             }
             if ((pages_done_mask & (1u << p)) != 0) {
                 continue;
             }
             current_page = p;
-            if (p != CJTAG_CCFG_PAGE_IDX && (!sbl_dump_page(&sbl, p, scratch_page) || !page_write(p, scratch_page))) {
+            if (!sbl_dump_page(&sbl, p, scratch_page) || !dump_slot_write_page(slot, p, scratch_page)) {
                 ok = false;
                 break;
             }
@@ -959,53 +1649,106 @@ static void run_sbl_session(const sblprobe_result_t *map)
             ESP_LOGI(TAG, "%s", status_msg);
             vTaskDelay(1);
         }
-    } else if (mode == CJTAG_MODE_FLASH) {
-        if (!sbl_stream_begin(&sbl)) {
-            ok = false;
-        }
-        for (uint32_t p = 0; ok && p < staged_pages; p++) {
-            if (state != STATE_RUNNING) {
-                ok = false;
-                break;
-            }
-            current_page = p;
-            if (!page_read(p, scratch_page) || !sbl_stream_page(&sbl, scratch_page, CJTAG_PAGE) ||
-                !sbl_verify_page(&sbl, p, scratch_page)) {
-                ok = false;
-                break;
-            }
+        if (ok) {
             xSemaphoreTake(lock, portMAX_DELAY);
-            pages_done_mask |= (1u << p);
-            pages_done_count = popcount32(pages_done_mask);
-            snprintf(status_msg, sizeof status_msg, "Flashing %s (SBL): page %" PRIu32 " / %" PRIu32 " verified",
-                     active_mac, pages_done_count, total_pages_target);
+            ok = dump_slot_commit(slot, ieee_mac, user_id, bl_config, found_mac, fcfg1_buf, has_ccfg_mac ? 1u : 0u);
+            if (ok) {
+                active_dump_slot = -1;
+                active_dump_erased = false;
+                update_health_locked(has_ccfg_mac, has_p29_mac, ccfg_mac_blank, bl_config, ieee_mac, found_mac);
+            }
             xSemaphoreGive(lock);
-            ESP_LOGI(TAG, "%s", status_msg);
-            vTaskDelay(1);
+            if (ok) {
+                s_len += (size_t)snprintf(summary + s_len, sizeof summary - s_len, "dumped to slot #%d", slot + 1);
+            }
         }
-        if (ok && !sbl_stream_end(&sbl)) {
-            ok = false;
-        }
-        if (ok && staged_wipe_nv) {
-            current_page = CJTAG_NV_PAGE_IDX;
-            if (!page_read(CJTAG_NV_PAGE_IDX, scratch_page) || !sbl_write_nv(&sbl, scratch_page) ||
-                !sbl_verify_page(&sbl, CJTAG_NV_PAGE_IDX, scratch_page)) {
-                ok = false;
-            } else {
+    } else if (cur_mode == CJTAG_MODE_PROVISION) {
+        s_len += (size_t)snprintf(summary + s_len, sizeof summary - s_len, "backup skipped (known)");
+    }
+
+    // --- Phase 2: Safe Auto-Fix (program-only CCFG MAC fill from page 29) ---
+    if (ok && state == STATE_RUNNING && !has_ccfg_mac) {
+        bool allow_fix = (cur_mode == CJTAG_MODE_PROVISION && prov_auto_fix) ||
+                         (cur_mode == CJTAG_MODE_FLASH && staged_fix_ccfg_mac);
+        if (allow_fix && has_p29_mac && ccfg_mac_blank) {
+            if (sbl_write_ccfg_mac(&sbl, found_mac)) {
+                has_ccfg_mac = true;
+                ccfg_mac_blank = false;
+                s_len += (size_t)snprintf(summary + s_len, sizeof summary - s_len, "%sCCFG MAC filled from p29",
+                                          s_len ? "; " : "");
                 xSemaphoreTake(lock, portMAX_DELAY);
-                pages_done_mask |= (1u << staged_pages);
-                pages_done_count = popcount32(pages_done_mask);
-                snprintf(status_msg, sizeof status_msg, "Flashing %s (SBL): page %" PRIu32 " / %" PRIu32 " verified",
-                         active_mac, pages_done_count, total_pages_target);
+                update_health_locked(has_ccfg_mac, has_p29_mac, ccfg_mac_blank, bl_config, ieee_mac, found_mac);
                 xSemaphoreGive(lock);
             }
         }
     }
 
-    // Power-cycle cleanly into the sensor firmware
+    // --- Phase 3: Flash Staged Image ---
+    bool want_flash =
+        (cur_mode == CJTAG_MODE_FLASH) || (cur_mode == CJTAG_MODE_PROVISION && prov_flash_staged && staged_pages > 0);
+    if (ok && state == STATE_RUNNING && want_flash) {
+        if (!has_ccfg_mac) {
+            blocked_for_repair = true;
+            s_len +=
+                (size_t)snprintf(summary + s_len, sizeof summary - s_len,
+                                 "%sCCFG MAC missing/corrupt — switch to cJTAG & One-Click Repair", s_len ? "; " : "");
+        } else {
+            uint32_t target = staged_pages + (staged_wipe_nv ? 1u : 0u);
+            xSemaphoreTake(lock, portMAX_DELAY);
+            run_phase = PHASE_FLASH;
+            pages_done_mask = 0;
+            pages_done_count = 0;
+            total_pages_target = target;
+            xSemaphoreGive(lock);
+            if (!sbl_stream_begin(&sbl)) {
+                ok = false;
+            }
+            for (uint32_t p = 0; ok && p < staged_pages; p++) {
+                if (state != STATE_RUNNING) {
+                    ok = false;
+                    break;
+                }
+                current_page = p;
+                if (!stage_read_page(p, scratch_page) || !sbl_stream_page(&sbl, scratch_page, CJTAG_PAGE) ||
+                    !sbl_verify_page(&sbl, p, scratch_page)) {
+                    ok = false;
+                    break;
+                }
+                xSemaphoreTake(lock, portMAX_DELAY);
+                pages_done_mask |= (1u << p);
+                pages_done_count = popcount32(pages_done_mask);
+                snprintf(status_msg, sizeof status_msg, "Flashing %s (SBL): page %" PRIu32 " / %" PRIu32 " verified",
+                         active_mac, pages_done_count, target);
+                xSemaphoreGive(lock);
+                ESP_LOGI(TAG, "%s", status_msg);
+                vTaskDelay(1);
+            }
+            if (ok && !sbl_stream_end(&sbl)) {
+                ok = false;
+            }
+            if (ok && staged_wipe_nv) {
+                current_page = CJTAG_NV_PAGE_IDX;
+                memset(scratch_page, 0xFF, CJTAG_PAGE);
+                if (!sbl_write_nv(&sbl, scratch_page) || !sbl_verify_page(&sbl, CJTAG_NV_PAGE_IDX, scratch_page)) {
+                    ok = false;
+                } else {
+                    xSemaphoreTake(lock, portMAX_DELAY);
+                    pages_done_mask |= (1u << staged_pages);
+                    pages_done_count = popcount32(pages_done_mask);
+                    xSemaphoreGive(lock);
+                }
+            }
+            if (ok) {
+                s_len += (size_t)snprintf(summary + s_len, sizeof summary - s_len, "%sflashed %" PRIu32 " pages%s",
+                                          s_len ? "; " : "", target, staged_wipe_nv ? " (+NV wipe)" : "");
+            }
+        }
+    }
+
+    // Power-cycle cleanly into sensor firmware (and honor bench_power)
     release_sbl_pins(true);
     vTaskDelay(pdMS_TO_TICKS(50));
-    sbl_power(NULL, true);
+    restore_idle_power();
 
     xSemaphoreTake(lock, portMAX_DELAY);
     task_busy = false;
@@ -1022,28 +1765,17 @@ static void run_sbl_session(const sblprobe_result_t *map)
         return;
     }
 
-    if (mode == CJTAG_MODE_DUMP) {
-        dump_ready = true;
-        fcfg1_ready = true;
-        snprintf(status_msg, sizeof status_msg,
-                 "SBL dump complete for %s (128 KB flash + 1 KB FCFG1 verified; R=pad %d, T=pad %d, BD=pad %d).",
-                 active_mac, map->r_pad, map->t_pad, map->backdoor_pad);
-    } else {
-        staged_bytes = 0;
-        staged_pages = 0;
-        free_page_bufs();
-        snprintf(status_msg, sizeof status_msg,
-                 "SBL flash complete for %s (%" PRIu32 " pages verified, page 31 intact).", active_mac,
-                 pages_done_count);
-    }
+    run_phase = PHASE_NONE;
     done_seq++;
     state = STATE_DONE;
+    snprintf(status_msg, sizeof status_msg, "%s (SBL): %s. Lift probes!%s", active_mac, summary[0] ? summary : "done",
+             blocked_for_repair ? " (Repair needed)" : "");
     xSemaphoreGive(lock);
     ESP_LOGI(TAG, "%s", status_msg);
 }
 
-// Whether the running sensor drives (or pulls up) the pad under a probe: high against the ESP's pull-down at some
-// point within a second (a UART's T idles high; a firmware may pull its R up).
+// --- Experimental W/S check ---
+
 static bool witness_alive(int gpio)
 {
     gpio_num_t pin = (gpio_num_t)gpio;
@@ -1059,7 +1791,6 @@ static bool witness_alive(int gpio)
     return alive;
 }
 
-// One power-up of the sensor (probe 2's pad held low across it, or released): is probe 1's pad alive?
 static bool ws_run(bool hold)
 {
     release_sbl_pins(true);
@@ -1069,14 +1800,10 @@ static bool ws_run(bool hold)
     }
     sbl_power(NULL, true);
     bool alive = witness_alive(cfg_sbl_pins[0]);
-    release_sbl_pins(true);  // released, then powered off
+    release_sbl_pins(true);
     return alive;
 }
 
-// W/S check (the user, 2026-11-07: after T/R; probe 1 on a known pad, T preferably, probe 2 on the pad to test): a
-// power-up with probe 2 released, then one with its pad held low. Holding S (RESET_N) low keeps the chip in reset, so
-// probe 1's pad stays dead; holding W changes nothing (as the backdoor it would start the bootloader, which drives T as
-// well). Each twice, the same both times. Needs a firmware that drives (or pulls up) probe 1's pad while it runs.
 static void ws_check(const sblprobe_io_t *io)
 {
     if (!touch_gate(io)) {
@@ -1095,28 +1822,20 @@ static void ws_check(const sblprobe_io_t *io)
                      free0 ? "alive" : "dead", free1 ? "alive" : "dead", held0 ? "alive" : "dead",
                      held1 ? "alive" : "dead");
         } else if (!free0) {
-            snprintf(
-                status_msg, sizeof status_msg,
-                "W/S: can't tell: the running sensor does not drive the pad under GPIO%d. Put probe 1 on the other "
-                "of T/R and try again.",
-                p1);
+            snprintf(status_msg, sizeof status_msg,
+                     "W/S: can't tell: the running sensor does not drive GPIO%d. Put probe 1 on the other of T/R.", p1);
         } else if (!held0) {
-            snprintf(
-                status_msg, sizeof status_msg,
-                "W/S: the pad under GPIO%d is S (held low, it kept the sensor in reset). The T/R identification is "
-                "kept.",
-                p2);
+            snprintf(status_msg, sizeof status_msg,
+                     "W/S: the pad under GPIO%d is S (held low, it kept the sensor in reset).", p2);
         } else {
-            snprintf(
-                status_msg, sizeof status_msg,
-                "W/S: the pad under GPIO%d is W (holding it low changed nothing; not S). The T/R identification is "
-                "kept.",
-                p2);
+            snprintf(status_msg, sizeof status_msg,
+                     "W/S: the pad under GPIO%d is W (holding it low changed nothing; not S).", p2);
         }
         done_seq++;
         state = STATE_DONE;
     }
     xSemaphoreGive(lock);
+    restore_idle_power();
     ESP_LOGI(TAG, "%s", status_msg);
 }
 
@@ -1127,15 +1846,13 @@ static void identified_done(const char *how)
         identified = true;
         done_seq++;
         state = STATE_DONE;
-        snprintf(status_msg, sizeof status_msg,
-                 "Identified %s: %s. Lift it; then Dump or Flash, with a sensor on the same pads.", id_mac, how);
+        snprintf(status_msg, sizeof status_msg, "Identified %s: %s. Lift probes.", id_mac, how);
     }
     xSemaphoreGive(lock);
+    restore_idle_power();
     ESP_LOGI(TAG, "%s", status_msg);
 }
 
-// Identify: find the pins with the chosen transport (cJTAG, SBL, or cJTAG then SBL), confirm them, remember them,
-// and let the sensor go (released, unpowered). Reads nothing but what identifies it; never writes.
 static void identify(cjtag_t *cj, esp_pin_ctx_t *pctx, const sblprobe_io_t *sbl_io)
 {
     cjtag_transport_t tr = cfg_transport;
@@ -1149,6 +1866,7 @@ static void identify(cjtag_t *cj, esp_pin_ctx_t *pctx, const sblprobe_io_t *sbl_
             vTaskDelay(pdMS_TO_TICKS(50));
         }
         if (probe_with_polarity(cj, pctx, cfg_pin_a, cfg_pin_b, true)) {
+            xSemaphoreTake(lock, portMAX_DELAY);
             id_transport = 1;
             id_tck = pctx->tck_pin;
             id_tms = pctx->tms_pin;
@@ -1160,9 +1878,12 @@ static void identify(cjtag_t *cj, esp_pin_ctx_t *pctx, const sblprobe_io_t *sbl_
             active_transport = 1;
             active_tck = id_tck;
             active_tms = id_tms;
-            cjtag_release_and_reset(cj);  // not left halted
+            update_health_locked(cj->has_ccfg_mac, cj->has_p29_mac, cj->ccfg_mac_blank, cj->bl_config, cj->ieee_mac,
+                                 cj->mac);
+            xSemaphoreGive(lock);
+            cjtag_release_and_reset(cj);
             release_cjtag_pins(cfg_pin_a, cfg_pin_b);
-            release_sbl_pins(true);
+            release_sbl_pins(false);
             char how[64];
             snprintf(how, sizeof how, "cJTAG, TCKC (C) GPIO%d, TMSC (M) GPIO%d", id_tck, id_tms);
             identified_done(how);
@@ -1170,7 +1891,6 @@ static void identify(cjtag_t *cj, esp_pin_ctx_t *pctx, const sblprobe_io_t *sbl_
         }
     }
     if (tr == CJTAG_TRANSPORT_SBL2) {
-        const int pads = 2;  // the two probes
         if (!touch_gate(sbl_io)) {
             if (!need_lift) {
                 note("Waiting: hold the two probes on the sensor's TX and RX pads");
@@ -1178,7 +1898,7 @@ static void identify(cjtag_t *cj, esp_pin_ctx_t *pctx, const sblprobe_io_t *sbl_
             return;
         }
         sblprobe_result_t found = {0};
-        if (sblprobe_find_n(sbl_io, pads, &found)) {
+        if (sblprobe_find_n(sbl_io, 2, &found)) {
             char where[24];
             snprintf(where, sizeof where, "R=GPIO%d T=GPIO%d", cfg_sbl_pins[found.r_pad], cfg_sbl_pins[found.t_pad]);
             note("Found the bootloader on %s, backdoor GPIO%d: confirming", where, cfg_sbl_pins[found.backdoor_pad]);
@@ -1186,27 +1906,41 @@ static void identify(cjtag_t *cj, esp_pin_ctx_t *pctx, const sblprobe_io_t *sbl_
             char err[96] = "";
             release_sbl_pins(true);
             if (sblprobe_enter(sbl_io, &found, &cid, err, sizeof err) && cid == found.chip_id) {
-                // who it is: the CCFG MAC (or the FCFG1 one), read through the bootloader just entered
                 sbl_t sbl;
                 sbl_io_t sio = {.write = sbl_uart_write, .read = sbl_uart_read, .flush_input = sbl_uart_flush};
                 sbl_init(&sbl, &sio);
-                uint8_t mac[8] = {0}, ieee[8] = {0};
-                bool ccfg = sbl_read_memory(&sbl, CJTAG_CCFG_ADDR + 0x24u, mac, sizeof mac) && is_ascii_hex_mac(mac);
+                uint8_t mac[8] = {0}, p29[8] = {0}, ieee[8] = {0}, uid[4] = {0}, bl[4] = {0};
+                bool read_ccfg = sbl_read_memory(&sbl, CJTAG_CCFG_ADDR + 0x24u, mac, sizeof mac);
+                bool has_ccfg = read_ccfg && is_ascii_hex_mac(mac);
+                bool blank = read_ccfg;
+                for (int i = 0; blank && i < 8; i++) {
+                    if (mac[i] != 0xFF) {
+                        blank = false;
+                    }
+                }
+                bool has_p29 = sbl_read_memory(&sbl, 0x0001D000u, p29, sizeof p29) && is_ascii_hex_mac(p29);
+                sbl_read_memory(&sbl, 0x50001294u, uid, sizeof uid);
                 sbl_read_memory(&sbl, 0x500012F0u, ieee, sizeof ieee);
-                if (ccfg) {
+                sbl_read_memory(&sbl, CJTAG_CCFG_ADDR + 0x30u, bl, sizeof bl);
+                xSemaphoreTake(lock, portMAX_DELAY);
+                if (has_ccfg) {
                     memcpy(id_mac, mac, 8);
+                } else if (has_p29) {
+                    memcpy(id_mac, p29, 8);
                 } else {
                     snprintf(id_mac, sizeof id_mac, "%08" PRIX32, le32(ieee));
                 }
                 id_mac[8] = 0;
                 memcpy(active_mac, id_mac, sizeof active_mac);
+                active_user_id = le32(uid);
+                active_bl_config = le32(bl);
                 active_ieee_mac = ((uint64_t)le32(ieee + 4) << 32) | le32(ieee);
                 active_transport = 2;
-                xSemaphoreTake(lock, portMAX_DELAY);
                 saved_sbl_map = found;
                 have_sbl_map = true;
                 id_transport = 2;
-                id_pads = pads;
+                id_pads = 2;
+                update_health_locked(has_ccfg, has_p29, blank, active_bl_config, active_ieee_mac, id_mac);
                 xSemaphoreGive(lock);
                 release_sbl_pins(true);
                 char how[96];
@@ -1220,7 +1954,7 @@ static void identify(cjtag_t *cj, esp_pin_ctx_t *pctx, const sblprobe_io_t *sbl_
             note("Nothing answered on these two pads (%s): lift the probes, then try again", found.error);
         }
         release_sbl_pins(true);
-        need_lift = true;  // not again while they stay on
+        need_lift = true;
         touch_streak = 0;
         return;
     }
@@ -1250,7 +1984,12 @@ static void task(void *arg)
     sbl_power(NULL, false);
     for (;;) {
         if (state != STATE_ARMED && state != STATE_SLIPPED) {
-            if (sbl_powered) {
+            if (bench_power) {
+                if (!sbl_powered) {
+                    sbl_power(NULL, true);
+                }
+                power_detected = true;
+            } else if (sbl_powered) {
                 sbl_power(NULL, false);
             } else {
                 power_detected = probe_power_pin();
@@ -1263,7 +2002,52 @@ static void task(void *arg)
             identify(&cj, &pctx, &sbl_io);
             continue;
         }
-        // Dump or Flash: only the identified transport and pins, no search (the operator put the sensor back)
+
+        // One-Shot Provision or One-Click Repair: auto-detect polarity & run full pipeline in one probe touch!
+        if (mode == CJTAG_MODE_PROVISION || mode == CJTAG_MODE_REPAIR) {
+            cjtag_transport_t tr = (mode == CJTAG_MODE_REPAIR) ? CJTAG_TRANSPORT_CJTAG : cfg_transport;
+            if (tr == CJTAG_TRANSPORT_CJTAG) {
+                if (!sbl_powered) {
+                    sbl_power(NULL, true);
+                    vTaskDelay(pdMS_TO_TICKS(50));
+                }
+                if (probe_with_polarity(&cj, &pctx, cfg_pin_a, cfg_pin_b, true)) {
+                    run_cjtag_session(&cj, &pctx, cfg_pin_a, cfg_pin_b);
+                    continue;
+                }
+                vTaskDelay(pdMS_TO_TICKS(150));
+                continue;
+            }
+            if (tr == CJTAG_TRANSPORT_SBL2) {
+                if (!touch_gate(&sbl_io)) {
+                    if (!need_lift) {
+                        note("Waiting: hold the two probes on the sensor's TX and RX pads");
+                    }
+                    continue;
+                }
+                sblprobe_result_t found = {0};
+                if (sblprobe_find_n(&sbl_io, 2, &found)) {
+                    char err[96] = "";
+                    uint32_t cid = 0;
+                    release_sbl_pins(true);
+                    if (sblprobe_enter(&sbl_io, &found, &cid, err, sizeof err) && cid == found.chip_id) {
+                        run_sbl_session(&found);
+                        continue;
+                    }
+                    note("Not confirmed (%s): hold the probes still and try again", err);
+                } else {
+                    note("Nothing answered on these two pads (%s): lift probes, then try again", found.error);
+                }
+                release_sbl_pins(true);
+                need_lift = true;
+                touch_streak = 0;
+                continue;
+            }
+            vTaskDelay(pdMS_TO_TICKS(150));
+            continue;
+        }
+
+        // Legacy 2-step Dump, Flash, or Enable SBL: use identified transport & pins
         if (id_transport == 1) {
             if (!sbl_powered) {
                 sbl_power(NULL, true);
@@ -1306,10 +2090,40 @@ void cjtag_task_start(void)
     if (!lock) {
         lock = xSemaphoreCreateMutex();
     }
+    history_load();
+    dump_slots_scan();
     xTaskCreate(task, "cjtag", 8192, NULL, 6, NULL);
 }
 
-bool cjtag_task_stage_begin(bool wipe_nv, bool fix_ccfg_mac, char *err, size_t err_cap)
+// --- Public control API ---
+
+bool cjtag_task_set_bench_power(bool on, char *msg, size_t msg_cap)
+{
+    if (!lock) {
+        lock = xSemaphoreCreateMutex();
+    }
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bench_power = on;
+    if (state != STATE_RUNNING) {
+        sbl_power(NULL, on);
+        if (on) {
+            power_detected = true;
+        }
+    }
+    snprintf(msg, msg_cap,
+             on ? "Bench power ON (GPIO%d supplying 3.3V continuously)" : "Bench power OFF (automatic power control)",
+             cfg_power_pin);
+    xSemaphoreGive(lock);
+    ESP_LOGI(TAG, "%s", msg);
+    return true;
+}
+
+bool cjtag_task_get_bench_power(void)
+{
+    return bench_power;
+}
+
+bool cjtag_task_stage_begin(bool wipe_nv, bool fix_ccfg_mac, bool require_identified, char *err, size_t err_cap)
 {
     if (!lock) {
         lock = xSemaphoreCreateMutex();
@@ -1320,21 +2134,17 @@ bool cjtag_task_stage_begin(bool wipe_nv, bool fix_ccfg_mac, char *err, size_t e
         xSemaphoreGive(lock);
         return false;
     }
-    if (!identified) {
+    if (require_identified && !identified) {
         snprintf(err, err_cap, "identify the sensor's pins first (Identify)");
         xSemaphoreGive(lock);
         return false;
     }
-    free_page_bufs();
-    if (!ensure_page_bufs()) {
-        snprintf(err, err_cap, "unable to erase staging flash partition");
+    stage_erased = false;
+    if (!ensure_stage_erased()) {
+        snprintf(err, err_cap, "unable to erase staging flash region");
         xSemaphoreGive(lock);
         return false;
     }
-    state = STATE_IDLE;
-    mode = CJTAG_MODE_NONE;
-    dump_ready = false;
-    fcfg1_ready = false;
     staged_bytes = 0;
     staged_pages = 0;
     staged_wipe_nv = wipe_nv;
@@ -1345,56 +2155,182 @@ bool cjtag_task_stage_begin(bool wipe_nv, bool fix_ccfg_mac, char *err, size_t e
 
 bool cjtag_task_stage_feed(const uint8_t *data, size_t len)
 {
-    if (staged_bytes + len > CJTAG_APP_END || !page_part || !page_part_erased) {
+    if (staged_bytes + len > CJTAG_APP_END || !page_part || !stage_erased) {
         return false;
     }
-    if (len > 0 && esp_partition_write(page_part, staged_bytes, data, len) != ESP_OK) {
+    if (len > 0 && esp_partition_write(page_part, STAGE_OFF + staged_bytes, data, len) != ESP_OK) {
         return false;
     }
     staged_bytes += len;
     return true;
 }
 
-bool cjtag_task_stage_end(bool rx_ok, cjtag_transport_t transport, char *msg, size_t msg_cap)
+bool cjtag_task_stage_end(bool rx_ok, cjtag_transport_t transport, bool auto_arm, char *msg, size_t msg_cap)
 {
     xSemaphoreTake(lock, portMAX_DELAY);
-    if (!rx_ok || staged_bytes == 0 || (staged_bytes % 4u) != 0 || !page_read(0, scratch_page)) {
+    if (!rx_ok || staged_bytes == 0 || (staged_bytes % 4u) != 0 || !stage_read_page(0, scratch_page)) {
         staged_bytes = 0;
         staged_pages = 0;
-        free_page_bufs();
+        stage_erased = false;
         snprintf(msg, msg_cap, "invalid CC1310 image (must be 1..122880 bytes, multiple of 4)");
         xSemaphoreGive(lock);
         return false;
     }
-    // Verify Cortex-M3 vector table at start of page 0
     const uint8_t *p0 = scratch_page;
     uint32_t sp = le32(p0);
     uint32_t reset = le32(p0 + 4);
     if (!(sp > 0x20000000u && sp <= 0x20005000u && (reset & 1u) != 0 && reset < CJTAG_APP_END)) {
         staged_bytes = 0;
         staged_pages = 0;
-        free_page_bufs();
+        stage_erased = false;
         snprintf(msg, msg_cap, "refused: not a CC1310 image (invalid vector table in page 0)");
         xSemaphoreGive(lock);
         return false;
     }
 
     staged_pages = (uint32_t)((staged_bytes + CJTAG_PAGE - 1u) / CJTAG_PAGE);
-    total_pages_target = staged_pages + (staged_wipe_nv ? 1u : 0u);
+    if (auto_arm) {
+        total_pages_target = staged_pages + (staged_wipe_nv ? 1u : 0u);
+        pages_done_mask = 0;
+        pages_done_count = 0;
+        current_page = 0;
+        slip_count = 0;
+        run_phase = PHASE_FLASH;
+        active_mac[0] = '\0';
+        active_ieee_mac = 0;
+        active_transport = 0;
+        (void)transport;
+        mode = CJTAG_MODE_FLASH;
+        state = STATE_ARMED;
+        const char *tr_label = id_transport != 2 ? "cJTAG, identified pins"
+                               : id_pads == 2    ? "SBL, two hand probes on the identified TX/RX"
+                                                 : "SBL, identified pads";
+        snprintf(status_msg, sizeof status_msg,
+                 "Armed Station Flash [%s] (%u B, %" PRIu32 " pages%s) — connect sensor!", tr_label,
+                 (unsigned)staged_bytes, staged_pages, staged_wipe_nv ? " + NV wipe" : "");
+        snprintf(msg, msg_cap, "%s", status_msg);
+    } else {
+        snprintf(msg, msg_cap, "Staged %u B (%" PRIu32 " pages%s) — ready for One-Shot Provision",
+                 (unsigned)staged_bytes, staged_pages, staged_wipe_nv ? " + NV wipe" : "");
+    }
+    xSemaphoreGive(lock);
+    return true;
+}
+
+void cjtag_task_stage_clear(void)
+{
+    if (!lock) {
+        return;
+    }
+    xSemaphoreTake(lock, portMAX_DELAY);
+    if (state != STATE_RUNNING && !task_busy) {
+        staged_bytes = 0;
+        staged_pages = 0;
+        stage_erased = false;
+    }
+    xSemaphoreGive(lock);
+}
+
+bool cjtag_task_arm_provision(cjtag_transport_t transport, bool auto_fix, bool force_dump, bool flash_staged,
+                              bool wipe_nv, char *msg, size_t msg_cap)
+{
+    if (!lock) {
+        lock = xSemaphoreCreateMutex();
+    }
+    xSemaphoreTake(lock, portMAX_DELAY);
+    if (state == STATE_RUNNING || task_busy) {
+        snprintf(msg, msg_cap, "station operation in progress");
+        xSemaphoreGive(lock);
+        return false;
+    }
+    if (transport == CJTAG_TRANSPORT_SBL2 && !bench_power && !sbl_powered && !power_detected && !probe_power_pin()) {
+        snprintf(msg, msg_cap, "No sensor detected on GPIO%d: connect sensor VCC (+) to GPIO%d (not 3V3) and GND (-)",
+                 cfg_power_pin, cfg_power_pin);
+        xSemaphoreGive(lock);
+        return false;
+    }
+    if (flash_staged && staged_pages == 0) {
+        flash_staged = false;
+    }
+    cfg_transport = (transport == CJTAG_TRANSPORT_SBL2) ? CJTAG_TRANSPORT_SBL2 : CJTAG_TRANSPORT_CJTAG;
+    prov_auto_fix = auto_fix;
+    prov_force_dump = force_dump;
+    prov_flash_staged = flash_staged;
+    staged_wipe_nv = wipe_nv;
+    touch_streak = 0;
+    need_lift = false;
     pages_done_mask = 0;
     pages_done_count = 0;
+    total_pages_target = CJTAG_TOTAL_PAGES;
     current_page = 0;
     slip_count = 0;
+    active_dump_slot = -1;
+    active_dump_erased = false;
+    run_phase = PHASE_NONE;
     active_mac[0] = '\0';
+    active_ieee_mac = 0;
     active_transport = 0;
-    (void)transport;  // the identification's
-    mode = CJTAG_MODE_FLASH;
+    mode = CJTAG_MODE_PROVISION;
     state = STATE_ARMED;
-    const char *tr_label = id_transport != 2 ? "cJTAG, identified pins"
-                           : id_pads == 2    ? "SBL, two hand probes on the identified TX/RX"
-                                             : "SBL, identified pads";
-    snprintf(status_msg, sizeof status_msg, "Armed Station Flash [%s] (%u B, %" PRIu32 " pages%s) — connect sensor!",
-             tr_label, (unsigned)staged_bytes, staged_pages, staged_wipe_nv ? " + NV wipe" : "");
+    snprintf(status_msg, sizeof status_msg, "One-Shot Provision armed [%s]%s — touch probes to sensor!",
+             cfg_transport == CJTAG_TRANSPORT_SBL2 ? "SBL T/R" : "cJTAG M/C",
+             flash_staged ? " (dump if new + fix + flash)" : " (identify + dump if new + fix)");
+    snprintf(msg, msg_cap, "%s", status_msg);
+    xSemaphoreGive(lock);
+    return true;
+}
+
+bool cjtag_task_arm_repair(const char *target_mac, bool enable_sbl, bool flash_after, char *msg, size_t msg_cap)
+{
+    if (!lock) {
+        lock = xSemaphoreCreateMutex();
+    }
+    char norm_mac[12] = "";
+    if (target_mac && target_mac[0] != '\0') {
+        if (strcasecmp(target_mac, "fcfg1") == 0) {
+            snprintf(norm_mac, sizeof norm_mac, "FCFG1");
+        } else {
+            if (strlen(target_mac) != 8) {
+                snprintf(msg, msg_cap, "MAC must be 8 hex digits or 'fcfg1'");
+                return false;
+            }
+            for (int i = 0; i < 8; i++) {
+                norm_mac[i] = (char)toupper((unsigned char)target_mac[i]);
+            }
+            norm_mac[8] = '\0';
+            if (!is_ascii_hex_mac((const uint8_t *)norm_mac)) {
+                snprintf(msg, msg_cap, "MAC must be 8 valid hex digits (not 00000000)");
+                return false;
+            }
+        }
+    }
+    xSemaphoreTake(lock, portMAX_DELAY);
+    if (state == STATE_RUNNING || task_busy) {
+        snprintf(msg, msg_cap, "station operation in progress");
+        xSemaphoreGive(lock);
+        return false;
+    }
+    cfg_transport = CJTAG_TRANSPORT_CJTAG;
+    memcpy(repair_target_mac, norm_mac, sizeof repair_target_mac);
+    repair_enable_sbl = enable_sbl;
+    repair_flash_after = flash_after && (staged_pages > 0);
+    touch_streak = 0;
+    need_lift = false;
+    pages_done_mask = 0;
+    pages_done_count = 0;
+    total_pages_target = 1;
+    current_page = 0;
+    slip_count = 0;
+    active_dump_slot = -1;
+    active_dump_erased = false;
+    run_phase = PHASE_NONE;
+    active_mac[0] = '\0';
+    active_ieee_mac = 0;
+    active_transport = 0;
+    mode = CJTAG_MODE_REPAIR;
+    state = STATE_ARMED;
+    snprintf(status_msg, sizeof status_msg, "One-Click Repair armed [cJTAG M/C]%s%s — hold probes steadily!",
+             norm_mac[0] ? " (write MAC)" : "", enable_sbl ? " (+SBL)" : "");
     snprintf(msg, msg_cap, "%s", status_msg);
     xSemaphoreGive(lock);
     return true;
@@ -1410,6 +2346,7 @@ bool cjtag_task_arm(cjtag_mode_t new_mode, cjtag_transport_t transport, char *ms
     if (new_mode == CJTAG_MODE_NONE) {
         state = STATE_IDLE;
         mode = CJTAG_MODE_NONE;
+        run_phase = PHASE_NONE;
         active_transport = 0;
         xSemaphoreGive(lock);
         while (task_busy) {
@@ -1417,12 +2354,10 @@ bool cjtag_task_arm(cjtag_mode_t new_mode, cjtag_transport_t transport, char *ms
         }
         xSemaphoreTake(lock, portMAX_DELAY);
         release_cjtag_pins(cfg_pin_a, cfg_pin_b);
-        release_sbl_pins(true);
-        dump_ready = false;
-        fcfg1_ready = false;
-        staged_bytes = 0;
-        staged_pages = 0;
-        free_page_bufs();
+        release_sbl_pins(false);
+        restore_idle_power();
+        active_dump_slot = -1;
+        active_dump_erased = false;
         snprintf(status_msg, sizeof status_msg, "Disarmed.");
         snprintf(msg, msg_cap, "%s", status_msg);
         xSemaphoreGive(lock);
@@ -1432,64 +2367,52 @@ bool cjtag_task_arm(cjtag_mode_t new_mode, cjtag_transport_t transport, char *ms
     bool needs_pwr = (new_mode == CJTAG_MODE_IDENTIFY)
                          ? (transport == CJTAG_TRANSPORT_SBL2 || transport == CJTAG_TRANSPORT_WS)
                          : (id_transport == 2);
-    if (needs_pwr && !sbl_powered && !power_detected && !probe_power_pin()) {
+    if (needs_pwr && !bench_power && !sbl_powered && !power_detected && !probe_power_pin()) {
         snprintf(msg, msg_cap, "No sensor detected on GPIO%d: connect sensor VCC (+) to GPIO%d (not 3V3) and GND (-)",
                  cfg_power_pin, cfg_power_pin);
         xSemaphoreGive(lock);
         return false;
     }
 
-    touch_streak = 0;  // two hand-held probes: a fresh start
+    touch_streak = 0;
     need_lift = false;
-    if (new_mode == CJTAG_MODE_IDENTIFY && transport != CJTAG_TRANSPORT_WS) {  // a new one replaces the last one
+    active_dump_slot = -1;
+    active_dump_erased = false;
+    run_phase = PHASE_NONE;
+    if (new_mode == CJTAG_MODE_IDENTIFY && transport != CJTAG_TRANSPORT_WS) {
         identified = false;
         id_transport = 0;
         have_sbl_map = false;
         id_mac[0] = '\0';
         active_mac[0] = '\0';
+        active_ieee_mac = 0;
         active_tck = -1;
         active_tms = -1;
         active_transport = 0;
+        active_health.valid = false;
     }
-    if (new_mode == CJTAG_MODE_IDENTIFY) {  // the W/S check keeps the T/R identification
+    if (new_mode == CJTAG_MODE_IDENTIFY) {
         cfg_transport = transport;
         mode = new_mode;
         const char *label = (transport == CJTAG_TRANSPORT_SBL2) ? "SBL T/R, two probes"
                             : (transport == CJTAG_TRANSPORT_WS) ? "W/S check (experimental), two probes"
                                                                 : "cJTAG M/C, two probes";
-        if (transport == CJTAG_TRANSPORT_SBL2 || transport == CJTAG_TRANSPORT_WS) {
-            snprintf(status_msg, sizeof status_msg,
-                     "Identify armed [%s]: connect sensor (check VCC/+ is on GPIO%d, not 3V3)", label,
-                     OWS_PIN_STATION_POWER);
-        } else {
-            snprintf(status_msg, sizeof status_msg, "Identify armed [%s]: connect the sensor", label);
-        }
+        snprintf(status_msg, sizeof status_msg, "Identify armed [%s]: connect the sensor", label);
         state = STATE_ARMED;
         snprintf(msg, msg_cap, "%s", status_msg);
         xSemaphoreGive(lock);
         return true;
     }
     if (!identified) {
-        snprintf(msg, msg_cap, "identify the sensor's pins first (Identify)");
+        snprintf(msg, msg_cap, "identify the sensor's pins first (Identify), or use One-Shot Provision");
         xSemaphoreGive(lock);
         return false;
     }
-
     if (new_mode == CJTAG_MODE_ENABLE_SBL && id_transport != 1) {
         snprintf(msg, msg_cap, "Enable SBL requires cJTAG (M/C): Identify with cJTAG first");
         xSemaphoreGive(lock);
         return false;
     }
-
-    if (new_mode == CJTAG_MODE_DUMP) {
-        free_page_bufs();
-    }
-    if (!ensure_page_bufs()) {
-        snprintf(msg, msg_cap, "unable to prepare staging flash partition");
-        xSemaphoreGive(lock);
-        return false;
-    }
-
     if (new_mode == CJTAG_MODE_FLASH && staged_pages == 0) {
         snprintf(msg, msg_cap, "upload/stage a CC1310 .bin image first");
         xSemaphoreGive(lock);
@@ -1501,20 +2424,17 @@ bool cjtag_task_arm(cjtag_mode_t new_mode, cjtag_transport_t transport, char *ms
     current_page = 0;
     slip_count = 0;
     active_mac[0] = '\0';
+    active_ieee_mac = 0;
     active_tck = -1;
     active_tms = -1;
     active_transport = 0;
-    (void)transport;  // Dump and Flash use the identification's transport and pins
+    (void)transport;
     mode = new_mode;
 
     const char *tr_label = id_transport != 2 ? "cJTAG, identified pins"
                            : id_pads == 2    ? "SBL, two hand probes on the identified TX/RX"
                                              : "SBL, identified pads";
     if (new_mode == CJTAG_MODE_DUMP) {
-        dump_ready = false;
-        fcfg1_ready = false;
-        staged_bytes = 0;
-        staged_pages = 0;
         total_pages_target = CJTAG_TOTAL_PAGES;
         snprintf(status_msg, sizeof status_msg, "Armed Station Dump [%s] — connect sensor!", tr_label);
     } else if (new_mode == CJTAG_MODE_ENABLE_SBL) {
@@ -1532,56 +2452,305 @@ bool cjtag_task_arm(cjtag_mode_t new_mode, cjtag_transport_t transport, char *ms
     return true;
 }
 
-bool cjtag_task_get_dump_page(uint32_t page_idx, uint8_t *out_4k)
+// --- Dump cache accessors ---
+
+int cjtag_task_latest_dump_slot(void)
 {
-    if (page_idx >= CJTAG_TOTAL_PAGES || !lock) {
+    if (!lock) {
+        return -1;
+    }
+    xSemaphoreTake(lock, portMAX_DELAY);
+    int s = latest_dump_slot_locked();
+    xSemaphoreGive(lock);
+    return s;
+}
+
+bool cjtag_task_get_dump_slot_info(int slot, station_dump_info_t *out)
+{
+    if (!lock || !out) {
         return false;
     }
     xSemaphoreTake(lock, portMAX_DELAY);
-    bool ok = dump_ready && page_read(page_idx, out_4k);
+    if (slot < 0) {
+        slot = latest_dump_slot_locked();
+    }
+    bool ok = slot >= 0 && slot < (int)STATION_DUMP_SLOTS && dump_slots[slot].valid;
+    if (ok) {
+        *out = dump_slots[slot];
+    }
     xSemaphoreGive(lock);
     return ok;
 }
 
-bool cjtag_task_get_fcfg1(uint8_t *out_1k)
+bool cjtag_task_get_dump_slot_page(int slot, uint32_t page_idx, uint8_t *out_4k)
+{
+    if (!lock || page_idx >= CJTAG_TOTAL_PAGES) {
+        return false;
+    }
+    xSemaphoreTake(lock, portMAX_DELAY);
+    if (slot < 0) {
+        slot = latest_dump_slot_locked();
+    }
+    bool ok = false;
+    if (slot >= 0 && slot < (int)STATION_DUMP_SLOTS && dump_slots[slot].valid && ensure_part()) {
+        uint16_t ps = dump_slots[slot].page_slot[page_idx];
+        if (ps == POOL_SLOT_BLANK) {
+            memset(out_4k, 0xFF, CJTAG_PAGE);
+            ok = true;
+        } else if (ps < STATION_POOL_SLOTS) {
+            ok = esp_partition_read(page_part, pool_off(ps), out_4k, CJTAG_PAGE) == ESP_OK;
+        }
+    }
+    xSemaphoreGive(lock);
+    return ok;
+}
+
+bool cjtag_task_get_dump_slot_fcfg1(int slot, uint8_t *out_1k)
 {
     if (!lock) {
         return false;
     }
     xSemaphoreTake(lock, portMAX_DELAY);
-    bool ok = fcfg1_ready;
-    if (ok) {
-        memcpy(out_1k, fcfg1_buf, CJTAG_FCFG1_SIZE);
+    if (slot < 0) {
+        slot = latest_dump_slot_locked();
     }
+    bool ok =
+        slot >= 0 && slot < (int)STATION_DUMP_SLOTS && dump_slots[slot].valid && ensure_part() &&
+        esp_partition_read(page_part, manifest_off(slot) + MANIFEST_FCFG1_OFF, out_1k, CJTAG_FCFG1_SIZE) == ESP_OK;
     xSemaphoreGive(lock);
     return ok;
 }
 
-void cjtag_task_note_dump_downloaded(void)
+void cjtag_task_note_slot_exported(int slot)
 {
     if (!lock) {
         return;
     }
-    // The dump stays (until the next Dump, a staged image, or Disarm): a download sent is not a file saved (2026-11-07:
-    // Chrome held the 128 KB file as an unconfirmed download, and the dump was already gone), so it can be saved again
     xSemaphoreTake(lock, portMAX_DELAY);
-    if (dump_ready && active_mac[0] != '\0') {
-        memcpy(backed_up_mac, active_mac, sizeof backed_up_mac);
+    if (slot < 0) {
+        slot = latest_dump_slot_locked();
+    }
+    if (slot >= 0 && slot < (int)STATION_DUMP_SLOTS && dump_slots[slot].valid) {
+        if (!dump_slots[slot].exported && ensure_part()) {
+            uint32_t exp_magic = DUMP_EXPORTED_MAGIC;
+            if (esp_partition_write(page_part, manifest_off(slot) + MANIFEST_EXP_OFF, &exp_magic, sizeof exp_magic) ==
+                ESP_OK) {
+                dump_slots[slot].exported = true;
+            }
+        }
+        history_record(dump_slots[slot].ieee_mac, dump_slots[slot].mac);
+        if (active_health.valid && active_ieee_mac == dump_slots[slot].ieee_mac) {
+            active_health.in_history = true;
+        }
     }
     xSemaphoreGive(lock);
 }
 
+bool cjtag_task_clear_dumps(bool only_exported, char *msg, size_t msg_cap)
+{
+    if (!lock) {
+        return false;
+    }
+    xSemaphoreTake(lock, portMAX_DELAY);
+    if (state == STATE_RUNNING || task_busy) {
+        snprintf(msg, msg_cap, "station operation in progress");
+        xSemaphoreGive(lock);
+        return false;
+    }
+    int cleared = 0;
+    for (int i = 0; i < (int)STATION_DUMP_SLOTS; i++) {
+        if (dump_slots[i].valid && (!only_exported || dump_slots[i].exported)) {
+            if (erase_dump_slot(i)) {
+                cleared++;
+            }
+        }
+    }
+    if (active_health.valid) {
+        active_health.cached_slot = find_dump_slot(active_ieee_mac, active_mac);
+    }
+    snprintf(msg, msg_cap, "Cleared %d cached dump slot(s).", cleared);
+    xSemaphoreGive(lock);
+    return true;
+}
+
+int cjtag_task_unexported_count(void)
+{
+    if (!lock) {
+        return 0;
+    }
+    xSemaphoreTake(lock, portMAX_DELAY);
+    int n = 0;
+    for (int i = 0; i < (int)STATION_DUMP_SLOTS; i++) {
+        if (dump_slots[i].valid && !dump_slots[i].exported) {
+            n++;
+        }
+    }
+    xSemaphoreGive(lock);
+    return n;
+}
+
+bool cjtag_task_get_dump_page(uint32_t page_idx, uint8_t *out_4k)
+{
+    return cjtag_task_get_dump_slot_page(-1, page_idx, out_4k);
+}
+
+bool cjtag_task_get_fcfg1(uint8_t *out_1k)
+{
+    return cjtag_task_get_dump_slot_fcfg1(-1, out_1k);
+}
+
+void cjtag_task_note_dump_downloaded(void)
+{
+    cjtag_task_note_slot_exported(-1);
+}
+
 const char *cjtag_task_mac(void)
 {
-    return active_mac[0] ? active_mac : "UNKNOWN";
+    if (active_mac[0]) {
+        return active_mac;
+    }
+    int s = latest_dump_slot_locked();
+    return s >= 0 && dump_slots[s].mac[0] ? dump_slots[s].mac : "UNKNOWN";
 }
+
+// --- Persistent NVS history API ---
+
+size_t cjtag_task_history_json(char *out, size_t cap)
+{
+    if (!lock) {
+        lock = xSemaphoreCreateMutex();
+    }
+    xSemaphoreTake(lock, portMAX_DELAY);
+    size_t n = (size_t)snprintf(out, cap, "{\"count\":%u,\"max\":%u,\"entries\":[", (unsigned)history_count,
+                                (unsigned)STATION_HISTORY_MAX);
+    for (size_t i = 0; i < history_count && n + 64 < cap; i++) {
+        char m[9] = "";
+        if (history_entries[i].mac[0]) {
+            memcpy(m, history_entries[i].mac, 8);
+        }
+        n += (size_t)snprintf(out + n, cap - n, "%s{\"ieee_mac\":\"%016" PRIX64 "\",\"mac\":\"%s\"}", i ? "," : "",
+                              history_entries[i].ieee_mac, m);
+    }
+    n += (size_t)snprintf(out + n, cap - n, "]}");
+    xSemaphoreGive(lock);
+    return n < cap ? n : cap - 1;
+}
+
+static bool parse_hex64(const char *s, size_t len, uint64_t *out)
+{
+    if (len != 16) {
+        return false;
+    }
+    uint64_t v = 0;
+    for (size_t i = 0; i < 16; i++) {
+        char c = s[i];
+        uint64_t d;
+        if (c >= '0' && c <= '9') {
+            d = (uint64_t)(c - '0');
+        } else if (c >= 'A' && c <= 'F') {
+            d = (uint64_t)(c - 'A' + 10);
+        } else if (c >= 'a' && c <= 'f') {
+            d = (uint64_t)(c - 'a' + 10);
+        } else {
+            return false;
+        }
+        v = (v << 4) | d;
+    }
+    *out = v;
+    return v != 0;
+}
+
+int cjtag_task_history_import(const char *text, size_t len, char *msg, size_t msg_cap)
+{
+    if (!lock) {
+        lock = xSemaphoreCreateMutex();
+    }
+    xSemaphoreTake(lock, portMAX_DELAY);
+    int added = 0;
+    size_t i = 0;
+    while (i < len) {
+        while (i < len && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n' || text[i] == ',' ||
+                           text[i] == ';')) {
+            i++;
+        }
+        size_t start = i;
+        while (i < len && text[i] != '\r' && text[i] != '\n' && text[i] != ',' && text[i] != ';') {
+            i++;
+        }
+        size_t tlen = i - start;
+        while (tlen > 0 && (text[start + tlen - 1] == ' ' || text[start + tlen - 1] == '\t')) {
+            tlen--;
+        }
+        if (tlen == 0) {
+            continue;
+        }
+        // Accept: 8-char MAC, 16-char IEEE MAC, or "16hex:8hex" / "8hex:16hex"
+        const char *tok = text + start;
+        const char *sep = memchr(tok, ':', tlen);
+        if (!sep) {
+            sep = memchr(tok, ' ', tlen);
+        }
+        uint64_t ieee = 0;
+        char mac[9] = "";
+        if (sep) {
+            size_t l1 = (size_t)(sep - tok);
+            size_t l2 = tlen - l1 - 1;
+            const char *p2 = sep + 1;
+            if (l1 == 16 && l2 == 8 && parse_hex64(tok, 16, &ieee)) {
+                for (int k = 0; k < 8; k++) {
+                    mac[k] = (char)toupper((unsigned char)p2[k]);
+                }
+            } else if (l1 == 8 && l2 == 16 && parse_hex64(p2, 16, &ieee)) {
+                for (int k = 0; k < 8; k++) {
+                    mac[k] = (char)toupper((unsigned char)tok[k]);
+                }
+            }
+        } else if (tlen == 16) {
+            parse_hex64(tok, 16, &ieee);
+        } else if (tlen == 8) {
+            for (int k = 0; k < 8; k++) {
+                mac[k] = (char)toupper((unsigned char)tok[k]);
+            }
+        }
+        if (mac[0] && !is_ascii_hex_mac((const uint8_t *)mac)) {
+            mac[0] = '\0';
+        }
+        if (ieee != 0 || mac[0]) {
+            history_record(ieee, mac[0] ? mac : NULL);
+            added++;
+        }
+    }
+    snprintf(msg, msg_cap, "Imported %d entry(ies); total %u known backed-up sensors.", added, (unsigned)history_count);
+    xSemaphoreGive(lock);
+    return added;
+}
+
+bool cjtag_task_history_clear(char *msg, size_t msg_cap)
+{
+    if (!lock) {
+        lock = xSemaphoreCreateMutex();
+    }
+    xSemaphoreTake(lock, portMAX_DELAY);
+    history_count = 0;
+    bool ok = history_save();
+    if (active_health.valid) {
+        active_health.in_history = false;
+    }
+    snprintf(msg, msg_cap, ok ? "Backup history cleared." : "Failed to clear NVS history.");
+    xSemaphoreGive(lock);
+    return ok;
+}
+
+// --- JSON Status ---
 
 size_t cjtag_task_json(char *out, size_t cap)
 {
     static const char *state_names[] = {"idle", "armed", "running", "slipped", "done", "error"};
-    static const char *mode_names[] = {"none", "dump", "flash", "identify", "enable_sbl"};
+    static const char *mode_names[] = {"none", "dump", "flash", "identify", "enable_sbl", "provision", "repair"};
     static const char *tr_names[] = {"cjtag", "sbl", "auto", "sbl2", "ws"};
     static const char *act_tr_names[] = {"none", "cjtag", "sbl"};
+    static const char *phase_names[] = {"none", "dump", "repair", "flash"};
+    static const char *sbl_st_names[] = {"unknown", "ok", "enable_no_erase", "needs_erase"};
 
     if (!lock) {
         lock = xSemaphoreCreateMutex();
@@ -1593,26 +2762,60 @@ size_t cjtag_task_json(char *out, size_t cap)
     int r_gpio = (have_sbl_map && saved_sbl_map.r_pad >= 0) ? cfg_sbl_pins[saved_sbl_map.r_pad] : -1;
     int t_gpio = (have_sbl_map && saved_sbl_map.t_pad >= 0) ? cfg_sbl_pins[saved_sbl_map.t_pad] : -1;
     int bd_gpio = (have_sbl_map && saved_sbl_map.backdoor_pad >= 0) ? cfg_sbl_pins[saved_sbl_map.backdoor_pad] : -1;
-    int n = snprintf(out, cap,
-                     "{\"state\":\"%s\",\"mode\":\"%s\",\"transport\":\"%s\",\"active_transport\":\"%s\","
-                     "\"pin_a\":%d,\"pin_b\":%d,\"tck_pin\":%d,\"tms_pin\":%d,"
-                     "\"sbl_pins\":[%d,%d,%d,%d],\"power_pin\":%d,\"power_detected\":%s,"
-                     "\"sbl_map\":{\"found\":%s,\"r_pad\":%d,\"t_pad\":%d,\"backdoor_pad\":%d,"
-                     "\"r_gpio\":%d,\"t_gpio\":%d,\"backdoor_gpio\":%d,\"chip_id\":\"0x%08" PRIX32 "\"},"
-                     "\"mac\":%s,\"user_id\":\"0x%08" PRIX32 "\",\"bl_config\":\"0x%08" PRIX32 "\","
-                     "\"ieee_mac\":\"%016" PRIX64 "\",\"pages_done\":%" PRIu32 ",\"total_pages\":%" PRIu32 ","
-                     "\"current_page\":%" PRIu32 ",\"slips\":%" PRIu32 ",\"done_seq\":%" PRIu32 ",\"dump_ready\":%s,"
-                     "\"fcfg1_ready\":%s,\"staged_bytes\":%u,\"identified\":%s,\"id_transport\":\"%s\","
-                     "\"id_tck\":%d,\"id_tms\":%d,\"msg\":%s}",
-                     state_names[state], mode_names[mode], tr_names[cfg_transport], act_tr_names[active_transport],
-                     cfg_pin_a, cfg_pin_b, active_tck, active_tms, cfg_sbl_pins[0], cfg_sbl_pins[1], cfg_sbl_pins[2],
-                     cfg_sbl_pins[3], cfg_power_pin, power_detected ? "true" : "false", have_sbl_map ? "true" : "false",
-                     have_sbl_map ? saved_sbl_map.r_pad : -1, have_sbl_map ? saved_sbl_map.t_pad : -1,
-                     have_sbl_map ? saved_sbl_map.backdoor_pad : -1, r_gpio, t_gpio, bd_gpio,
-                     have_sbl_map ? saved_sbl_map.chip_id : 0u, mac_js, active_user_id, active_bl_config,
-                     active_ieee_mac, pages_done_count, total_pages_target, current_page, slip_count, done_seq,
-                     dump_ready ? "true" : "false", fcfg1_ready ? "true" : "false", (unsigned)staged_bytes,
-                     identified ? "true" : "false", act_tr_names[id_transport], id_tck, id_tms, msg_js);
+    int latest = latest_dump_slot_locked();
+    const char *mac_src = !active_health.valid           ? "unknown"
+                          : active_health.has_ccfg_mac   ? "ccfg"
+                          : active_health.has_p29_mac    ? "page29"
+                          : active_health.ccfg_mac_blank ? "none"
+                                                         : "corrupt";
+    bool backed_up = active_health.valid && (active_health.in_history || active_health.cached_slot >= 0);
+
+    size_t n = (size_t)snprintf(
+        out, cap,
+        "{\"state\":\"%s\",\"mode\":\"%s\",\"phase\":\"%s\",\"transport\":\"%s\",\"active_transport\":\"%s\","
+        "\"pin_a\":%d,\"pin_b\":%d,\"tck_pin\":%d,\"tms_pin\":%d,"
+        "\"sbl_pins\":[%d,%d,%d,%d],\"power_pin\":%d,\"power_detected\":%s,"
+        "\"bench_power\":%s,\"power_on\":%s,"
+        "\"sbl_map\":{\"found\":%s,\"r_pad\":%d,\"t_pad\":%d,\"backdoor_pad\":%d,"
+        "\"r_gpio\":%d,\"t_gpio\":%d,\"backdoor_gpio\":%d,\"chip_id\":\"0x%08" PRIX32 "\"},"
+        "\"mac\":%s,\"user_id\":\"0x%08" PRIX32 "\",\"bl_config\":\"0x%08" PRIX32 "\","
+        "\"ieee_mac\":\"%016" PRIX64 "\",\"pages_done\":%" PRIu32 ",\"total_pages\":%" PRIu32 ","
+        "\"current_page\":%" PRIu32 ",\"slips\":%" PRIu32 ",\"done_seq\":%" PRIu32 ","
+        "\"dump_ready\":%s,\"fcfg1_ready\":%s,\"latest_slot\":%d,"
+        "\"staged_bytes\":%u,\"staged_pages\":%" PRIu32 ",\"staged_wipe_nv\":%s,"
+        "\"identified\":%s,\"id_transport\":\"%s\",\"id_tck\":%d,\"id_tms\":%d,"
+        "\"history_count\":%u,\"slots_max\":%u,\"pool_used\":%" PRIu32 ",\"pool_total\":%u,"
+        "\"health\":{\"valid\":%s,\"mac_source\":\"%s\",\"ccfg_mac_blank\":%s,"
+        "\"sbl_state\":\"%s\",\"backed_up\":%s,\"in_history\":%s,\"cached_slot\":%d},"
+        "\"dumps\":[",
+        state_names[state], mode_names[mode], phase_names[run_phase], tr_names[cfg_transport],
+        act_tr_names[active_transport], cfg_pin_a, cfg_pin_b, active_tck, active_tms, cfg_sbl_pins[0], cfg_sbl_pins[1],
+        cfg_sbl_pins[2], cfg_sbl_pins[3], cfg_power_pin, power_detected ? "true" : "false",
+        bench_power ? "true" : "false", sbl_powered ? "true" : "false", have_sbl_map ? "true" : "false",
+        have_sbl_map ? saved_sbl_map.r_pad : -1, have_sbl_map ? saved_sbl_map.t_pad : -1,
+        have_sbl_map ? saved_sbl_map.backdoor_pad : -1, r_gpio, t_gpio, bd_gpio,
+        have_sbl_map ? saved_sbl_map.chip_id : 0u, mac_js, active_user_id, active_bl_config, active_ieee_mac,
+        pages_done_count, total_pages_target, current_page, slip_count, done_seq, latest >= 0 ? "true" : "false",
+        latest >= 0 ? "true" : "false", latest, (unsigned)staged_bytes, staged_pages, staged_wipe_nv ? "true" : "false",
+        identified ? "true" : "false", act_tr_names[id_transport], id_tck, id_tms, (unsigned)history_count,
+        (unsigned)STATION_DUMP_SLOTS, pool_used_count_locked(), (unsigned)STATION_POOL_SLOTS,
+        active_health.valid ? "true" : "false", mac_src, active_health.ccfg_mac_blank ? "true" : "false",
+        sbl_st_names[active_health.sbl_state], backed_up ? "true" : "false",
+        active_health.in_history ? "true" : "false", active_health.cached_slot);
+
+    bool first = true;
+    for (int i = 0; i < (int)STATION_DUMP_SLOTS && n + 128 < cap; i++) {
+        if (!dump_slots[i].valid) {
+            continue;
+        }
+        n += (size_t)snprintf(out + n, cap - n,
+                              "%s{\"slot\":%d,\"mac\":\"%s\",\"ieee_mac\":\"%016" PRIX64
+                              "\",\"exported\":%s,\"seq\":%" PRIu32 "}",
+                              first ? "" : ",", i, dump_slots[i].mac, dump_slots[i].ieee_mac,
+                              dump_slots[i].exported ? "true" : "false", dump_slots[i].seq);
+        first = false;
+    }
+    n += (size_t)snprintf(out + n, cap - n, "],\"msg\":%s}", msg_js);
     xSemaphoreGive(lock);
-    return n < 0 ? 0 : ((size_t)n < cap ? (size_t)n : cap - 1);
+    return n < cap ? n : cap - 1;
 }
