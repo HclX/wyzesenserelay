@@ -17,8 +17,8 @@
 #define OWS_REPO_URL      "https://github.com/HclX/openwyzesense/releases"
 #define RELAY_REPO_URL    "https://github.com/HclX/wyzesenserelay/releases"
 #define MAX_MANIFEST_SIZE 16384u
-#define MAX_BOOT_SIZE     SBL_SLOT_A                // 4096 B
-#define MAX_SLOT_SIZE     (SBL_SLOT_B - SBL_SLOT_A) // 57344 B (56 KB)
+#define MAX_BOOT_SIZE     SBL_SLOT_A                 // 4096 B
+#define MAX_SLOT_SIZE     (SBL_SLOT_B - SBL_SLOT_A)  // 57344 B (56 KB)
 #define MAX_ZIP_COMP_SIZE 61440u
 
 static const char *TAG = "ows_fetch";
@@ -256,7 +256,8 @@ static bool extract_from_zip(const char *zip_url, const char *want_boot, const c
                 break;
             }
             bool ok = http_read_exact(c, comp, comp_sz);
-            size_t out_n = ok ? tinfl_decompress_mem_to_mem(dst, uncomp_sz, comp, comp_sz, 0) : TINFL_DECOMPRESS_MEM_TO_MEM_FAILED;
+            size_t out_n =
+                ok ? tinfl_decompress_mem_to_mem(dst, uncomp_sz, comp, comp_sz, 0) : TINFL_DECOMPRESS_MEM_TO_MEM_FAILED;
             free(comp);
             if (!ok || out_n != uncomp_sz) {
                 snprintf(err, err_cap, "deflate decompression failed for %s", name);
@@ -291,8 +292,8 @@ static bool extract_from_zip(const char *zip_url, const char *want_boot, const c
 
 static bool valid_sensor_model(const char *s)
 {
-    return s && (!strcmp(s, "contact-v1") || !strcmp(s, "motion-v1") || !strcmp(s, "leak-v2") ||
-                 !strcmp(s, "climate-v2"));
+    return s &&
+           (!strcmp(s, "contact-v1") || !strcmp(s, "motion-v1") || !strcmp(s, "leak-v2") || !strcmp(s, "climate-v2"));
 }
 
 bool ows_fetch_stage_release(const char *sensor, const char *version, bool wipe_nv, char *msg, size_t msg_cap)
@@ -362,7 +363,8 @@ bool ows_fetch_stage_release(const char *sensor, const char *version, bool wipe_
     } else {
         char boot_url[256], slot_url[256];
         snprintf(boot_url, sizeof boot_url, "%s/download/%s/ows-sensor-%s-boot-%s.bin", OWS_REPO_URL, ver, sensor, ver);
-        snprintf(slot_url, sizeof slot_url, "%s/download/%s/ows-sensor-%s-slot-a-%s.img", OWS_REPO_URL, ver, sensor, ver);
+        snprintf(slot_url, sizeof slot_url, "%s/download/%s/ows-sensor-%s-slot-a-%s.img", OWS_REPO_URL, ver, sensor,
+                 ver);
         ESP_LOGI(TAG, "Fetching %s (%s) loose assets", sensor, ver);
         ok = https_download_buf(boot_url, boot, MAX_BOOT_SIZE, &boot_len, msg, msg_cap) &&
              https_download_buf(slot_url, slot, MAX_SLOT_SIZE, &slot_len, msg, msg_cap);
