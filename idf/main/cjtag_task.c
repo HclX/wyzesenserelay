@@ -32,6 +32,9 @@
 //   0x60000..0x17FFFF (288 sectors = 1152 KB): Content-addressed 4 KB page pool (SHA-256 deduped; all-FF pages use 0 sectors)
 #define STAGE_OFF            0x00000u
 #define STAGE_SIZE           0x20000u
+#define STAGE_HDR_OFF        0x1E000u     // 4 KB sector inside STAGE_SIZE (pages 0-29 end at 0x1E000)
+#define STAGE_HDR_MAGIC      0x47415453u  // "STAG"
+#define STAGE_HDR_VER        1u
 #define MANIFEST_BASE_OFF    0x20000u
 #define MANIFEST_SLOT_SIZE   0x1000u
 #define MANIFEST_FCFG1_OFF   0x400u
@@ -66,6 +69,17 @@ typedef struct {
     int tck_pin;
     int tms_pin;
 } esp_pin_ctx_t;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t bytes;
+    uint32_t pages;
+    uint8_t wipe_nv;
+    uint8_t reserved[3];
+    char name[64];
+    char model[16];
+} stage_hdr_t;
 
 typedef struct {
     uint32_t magic;
@@ -160,16 +174,19 @@ static sblprobe_result_t saved_sbl_map;
 static int touch_streak;
 static bool need_lift;
 
-// Staged firmware image (lives in STAGE_OFF..STAGE_OFF+STAGE_SIZE, independent of dump cache)
+// Staged firmware image (lives in STAGE_OFF..STAGE_OFF+STAGE_SIZE, persisted via STAGE_HDR_OFF)
 static size_t staged_bytes;
 static uint32_t staged_pages;
 static bool staged_wipe_nv;
 static bool staged_fix_ccfg_mac;
+static char staged_name[64];
+static char staged_model[16];
 
 // Provision / Repair options
 static bool prov_auto_fix = true;
 static bool prov_force_dump;
 static bool prov_flash_staged;
+static bool prov_force_board;
 static char repair_target_mac[12];  // "", "FCFG1", or 8 hex chars
 static bool repair_enable_sbl = true;
 static bool repair_flash_after;
@@ -182,6 +199,9 @@ static uint32_t slip_count;
 static uint32_t done_seq;
 
 static char active_mac[9];
+static char active_model[16];
+static char active_fw_info[40];
+static char active_p0_hash[17];
 static uint32_t active_user_id;
 static uint32_t active_bl_config;
 static uint64_t active_ieee_mac;
@@ -367,6 +387,190 @@ static void sha256_16(const uint8_t *data, size_t len, uint8_t out16[16])
     memcpy(out16, full, 16);
 }
 
+// --- Sensor board / firmware identification (OWSI / OWSB + Stock Page 0 SHA-256) ---
+
+// Known stock Wyze Page 0 (0x00000..0x00FFF) SHA-256 fingerprints (hashes only, zero proprietary bytes).
+typedef struct {
+    const char *sha256_prefix;  // lowercase hex prefix (at least 16 chars)
+    const char *model;          // "contact-v1", "motion-v1", "leak-v2", "climate-v2", "dongle"
+    const char *label;
+} stock_p0_fp_t;
+
+static const stock_p0_fp_t k_stock_p0_table[] = {
+    {"226aae02a50ddd92", "contact-v1", "Stock contact-v1"}, {"6b47d2050d7c91f9", "contact-v1", "Stock contact-v1"},
+    {"6e81019f4d534556", "contact-v1", "Stock contact-v1"}, {"b8c69c31d431cd06", "motion-v1", "Stock motion-v1"},
+    {"f877e009d291f9f3", "motion-v1", "Stock motion-v1"},   {"dbfc7050f196bc8b", "leak-v2", "Stock leak-v2"},
+    {"571a5bbc1508e38c", "climate-v2", "Stock climate-v2"}, {"05055a2615306a04", "dongle", "Stock gateway v1.8"},
+    {"f3ab8d9aed683b58", "dongle", "Stock gateway v1.4"},   {NULL, NULL, NULL},
+};
+
+static const char *model_from_board_id(uint32_t board_id)
+{
+    switch (board_id) {
+        case 0x84892881u:
+            return "contact-v1";  // crc32("Wyze Sense v1 contact")
+        case 0xC96198DAu:
+            return "motion-v1";  // crc32("Wyze Sense v1 motion")
+        case 0xEA5F8330u:
+            return "leak-v2";  // crc32("Wyze Sense v2 leak")
+        case 0xCB92068Bu:
+            return "climate-v2";  // crc32("Wyze Sense v2 climate")
+        case 0xAA026E9Cu:
+            return "dongle";  // crc32("Wyze Sense dongle")
+        default:
+            return NULL;
+    }
+}
+
+static const char *model_from_board_name(const char *board)
+{
+    if (!board || !board[0]) {
+        return NULL;
+    }
+    if (strstr(board, "contact")) {
+        return "contact-v1";
+    }
+    if (strstr(board, "motion")) {
+        return "motion-v1";
+    }
+    if (strstr(board, "leak")) {
+        return "leak-v2";
+    }
+    if (strstr(board, "climate")) {
+        return "climate-v2";
+    }
+    if (strstr(board, "dongle")) {
+        return "dongle";
+    }
+    return NULL;
+}
+
+// Scan a 4 KB page for an OWSB v1 build-info block (magic "OWSB", version 1).
+static bool scan_owsb_in_page(const uint8_t *page, char *board_out, size_t bcap, char *app_out, size_t acap,
+                              char *ver_out, size_t vcap)
+{
+    for (size_t i = 0; i + 128 <= CJTAG_PAGE; i += 4) {
+        if (page[i] == 'O' && page[i + 1] == 'W' && page[i + 2] == 'S' && page[i + 3] == 'B' && page[i + 4] == 1) {
+            snprintf(board_out, bcap, "%.24s", (const char *)(page + i + 16));
+            snprintf(app_out, acap, "%.12s", (const char *)(page + i + 64));
+            snprintf(ver_out, vcap, "%.39s", (const char *)(page + i + 76));
+            return true;
+        }
+    }
+    return false;
+}
+
+typedef bool (*detect_read_page_fn)(void *ctx, uint32_t page_idx, uint8_t *out_4k);
+
+static void detect_firmware_info(detect_read_page_fn read_pg, void *ctx, char *model_out, size_t mcap, char *fw_out,
+                                 size_t fwcap, char *p0_hex_out, size_t hcap)
+{
+    model_out[0] = '\0';
+    fw_out[0] = '\0';
+    if (p0_hex_out && hcap) {
+        p0_hex_out[0] = '\0';
+    }
+    uint8_t *buf = malloc(CJTAG_PAGE);
+    if (!buf) {
+        return;
+    }
+
+    // 1. Check Slot A (page 1 = 0x01000) and Slot B (page 15 = 0x0F000) for OWSI dual-slot sensor image
+    static const uint32_t slot_pages[2] = {1u, 15u};
+    for (int s = 0; s < 2; s++) {
+        if (read_pg(ctx, slot_pages[s], buf) && memcmp(buf, "OWSI", 4) == 0) {
+            uint32_t board_id = le32(buf + 4);
+            const char *m = model_from_board_id(board_id);
+            if (m) {
+                snprintf(model_out, mcap, "%s", m);
+            }
+            char bname[28] = "", app[16] = "", ver[44] = "";
+            if (scan_owsb_in_page(buf, bname, sizeof bname, app, sizeof app, ver, sizeof ver) && ver[0]) {
+                snprintf(fw_out, fwcap, "OWS %.24s", ver);
+            } else {
+                uint32_t v = le32(buf + 8);
+                snprintf(fw_out, fwcap, "OWS slot %c (v%" PRIu32 ".%" PRIu32 ".%" PRIu32 ")", s == 0 ? 'A' : 'B',
+                         (v >> 16) & 0xFFu, (v >> 8) & 0xFFu, v & 0xFFu);
+            }
+            if (p0_hex_out && hcap && read_pg(ctx, 0, buf)) {
+                uint8_t h16[16];
+                sha256_16(buf, CJTAG_PAGE, h16);
+                snprintf(p0_hex_out, hcap, "%02x%02x%02x%02x%02x%02x%02x%02x", h16[0], h16[1], h16[2], h16[3], h16[4],
+                         h16[5], h16[6], h16[7]);
+            }
+            free(buf);
+            return;
+        }
+    }
+
+    // 2. Read page 0: check single-image OWSB (e.g., gateway-contact-v1) or Stock Page 0 SHA-256 fingerprint
+    if (read_pg(ctx, 0, buf)) {
+        uint8_t h16[16];
+        sha256_16(buf, CJTAG_PAGE, h16);
+        char hex16[17];
+        snprintf(hex16, sizeof hex16, "%02x%02x%02x%02x%02x%02x%02x%02x", h16[0], h16[1], h16[2], h16[3], h16[4],
+                 h16[5], h16[6], h16[7]);
+        if (p0_hex_out && hcap) {
+            snprintf(p0_hex_out, hcap, "%s", hex16);
+        }
+
+        char bname[28] = "", app[16] = "", ver[44] = "";
+        if (scan_owsb_in_page(buf, bname, sizeof bname, app, sizeof app, ver, sizeof ver)) {
+            const char *m = model_from_board_name(bname);
+            if (m) {
+                snprintf(model_out, mcap, "%s", m);
+            }
+            snprintf(fw_out, fwcap, "OWS %s %.18s", app[0] ? app : "app", ver);
+            free(buf);
+            return;
+        }
+
+        for (size_t i = 0; k_stock_p0_table[i].sha256_prefix != NULL; i++) {
+            size_t plen = strlen(k_stock_p0_table[i].sha256_prefix);
+            if (plen <= 16 && strncmp(hex16, k_stock_p0_table[i].sha256_prefix, plen) == 0) {
+                snprintf(model_out, mcap, "%s", k_stock_p0_table[i].model);
+                snprintf(fw_out, fwcap, "%s", k_stock_p0_table[i].label);
+                free(buf);
+                return;
+            }
+        }
+        snprintf(fw_out, fwcap, "Stock/unknown (p0=%.8s)", hex16);
+    }
+    free(buf);
+}
+
+static bool detect_read_stage_cb(void *ctx, uint32_t page_idx, uint8_t *out_4k)
+{
+    (void)ctx;
+    return page_idx < staged_pages && ensure_part() &&
+           esp_partition_read(page_part, STAGE_OFF + page_idx * CJTAG_PAGE, out_4k, CJTAG_PAGE) == ESP_OK;
+}
+
+static bool detect_read_dump_slot_cb(void *ctx, uint32_t page_idx, uint8_t *out_4k)
+{
+    int slot = *(const int *)ctx;
+    if (slot < 0 || slot >= (int)STATION_DUMP_SLOTS || !dump_slots[slot].valid || page_idx >= CJTAG_TOTAL_PAGES ||
+        !ensure_part()) {
+        return false;
+    }
+    uint16_t ps = dump_slots[slot].page_slot[page_idx];
+    if (ps == POOL_SLOT_BLANK) {
+        memset(out_4k, 0xFF, CJTAG_PAGE);
+        return true;
+    }
+    return ps < STATION_POOL_SLOTS && esp_partition_read(page_part, pool_off(ps), out_4k, CJTAG_PAGE) == ESP_OK;
+}
+
+static bool detect_read_cjtag_cb(void *ctx, uint32_t page_idx, uint8_t *out_4k)
+{
+    return cjtag_mem_read_block((cjtag_t *)ctx, page_idx * CJTAG_PAGE, out_4k, CJTAG_PAGE);
+}
+
+static bool detect_read_sbl_cb(void *ctx, uint32_t page_idx, uint8_t *out_4k)
+{
+    return sbl_read_memory((sbl_t *)ctx, page_idx * CJTAG_PAGE, out_4k, CJTAG_PAGE);
+}
+
 static void pool_gc_locked(void)
 {
     bool ref[STATION_POOL_SLOTS] = {0};
@@ -460,6 +664,12 @@ static void dump_slots_scan(void)
         if (ref[i] && esp_partition_read(page_part, pool_off((uint16_t)i), pool_cmp_buf, CJTAG_PAGE) == ESP_OK) {
             sha256_16(pool_cmp_buf, CJTAG_PAGE, pool_hash[i]);
             pool_valid[i] = true;
+        }
+    }
+    for (int i = 0; i < (int)STATION_DUMP_SLOTS; i++) {
+        if (dump_slots[i].valid) {
+            detect_firmware_info(detect_read_dump_slot_cb, &i, dump_slots[i].model, sizeof dump_slots[i].model,
+                                 dump_slots[i].fw_info, sizeof dump_slots[i].fw_info, NULL, 0);
         }
     }
 }
@@ -629,6 +839,8 @@ static bool dump_slot_commit(int slot, uint64_t ieee_mac, uint32_t user_id, uint
     dump_slots[slot].bl_config = bl_config;
     memcpy(dump_slots[slot].mac, hdr.mac, 9);
     memcpy(dump_slots[slot].page_slot, hdr.page_slot, sizeof hdr.page_slot);
+    detect_firmware_info(detect_read_dump_slot_cb, &slot, dump_slots[slot].model, sizeof dump_slots[slot].model,
+                         dump_slots[slot].fw_info, sizeof dump_slots[slot].fw_info, NULL, 0);
     return true;
 }
 
@@ -650,6 +862,55 @@ static bool ensure_stage_erased(void)
         stage_erased = true;
     }
     return true;
+}
+
+static void stage_load(void)
+{
+    staged_bytes = 0;
+    staged_pages = 0;
+    staged_name[0] = '\0';
+    if (!ensure_part()) {
+        return;
+    }
+    stage_hdr_t hdr = {0};
+    if (esp_partition_read(page_part, STAGE_HDR_OFF, &hdr, sizeof hdr) != ESP_OK) {
+        return;
+    }
+    if (hdr.magic != STAGE_HDR_MAGIC || hdr.version != STAGE_HDR_VER || hdr.bytes == 0 || hdr.bytes > CJTAG_APP_END ||
+        (hdr.bytes % 4u) != 0 || hdr.pages == 0 || hdr.pages > CJTAG_APP_PAGES) {
+        return;
+    }
+    staged_bytes = hdr.bytes;
+    staged_pages = hdr.pages;
+    staged_wipe_nv = hdr.wipe_nv != 0;
+    memcpy(staged_name, hdr.name, sizeof staged_name - 1);
+    staged_name[sizeof staged_name - 1] = '\0';
+    memcpy(staged_model, hdr.model, sizeof staged_model - 1);
+    staged_model[sizeof staged_model - 1] = '\0';
+    if (!staged_model[0]) {
+        char dummy_fw[40];
+        detect_firmware_info(detect_read_stage_cb, NULL, staged_model, sizeof staged_model, dummy_fw, sizeof dummy_fw,
+                             NULL, 0);
+    }
+    ESP_LOGI(TAG, "Restored staged firmware: %s [%s] (%u B, %" PRIu32 " pages)",
+             staged_name[0] ? staged_name : "(unnamed)", staged_model[0] ? staged_model : "unknown",
+             (unsigned)staged_bytes, staged_pages);
+}
+
+static void stage_save_hdr_locked(void)
+{
+    if (!ensure_part()) {
+        return;
+    }
+    stage_hdr_t hdr = {0};
+    hdr.magic = STAGE_HDR_MAGIC;
+    hdr.version = STAGE_HDR_VER;
+    hdr.bytes = (uint32_t)staged_bytes;
+    hdr.pages = staged_pages;
+    hdr.wipe_nv = staged_wipe_nv ? 1u : 0u;
+    snprintf(hdr.name, sizeof hdr.name, "%s", staged_name);
+    snprintf(hdr.model, sizeof hdr.model, "%s", staged_model);
+    (void)esp_partition_write(page_part, STAGE_HDR_OFF, &hdr, sizeof hdr);
 }
 
 static void update_health_locked(bool has_ccfg_mac, bool has_p29_mac, bool ccfg_mac_blank, uint32_t bl_config,
@@ -1255,6 +1516,18 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
         s_len += (size_t)snprintf(summary + s_len, sizeof summary - s_len, "backup skipped (known)");
     }
 
+    // Identify sensor board & current firmware (OWSI/OWSB or Stock Page 0 SHA-256)
+    if (!slipped && state == STATE_RUNNING) {
+        char det_model[16] = "", det_fw[40] = "", det_p0[17] = "";
+        detect_firmware_info(detect_read_cjtag_cb, cj, det_model, sizeof det_model, det_fw, sizeof det_fw, det_p0,
+                             sizeof det_p0);
+        xSemaphoreTake(lock, portMAX_DELAY);
+        snprintf(active_model, sizeof active_model, "%s", det_model);
+        snprintf(active_fw_info, sizeof active_fw_info, "%s", det_fw);
+        snprintf(active_p0_hash, sizeof active_p0_hash, "%s", det_p0);
+        xSemaphoreGive(lock);
+    }
+
     // --- Phase 2: Repair / Auto-Fix ---
     bool blocked_for_repair = false;
     if (!slipped && state == STATE_RUNNING) {
@@ -1358,12 +1631,18 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
     bool want_flash = (cur_mode == CJTAG_MODE_FLASH) ||
                       (cur_mode == CJTAG_MODE_PROVISION && prov_flash_staged && staged_pages > 0) ||
                       (cur_mode == CJTAG_MODE_REPAIR && repair_flash_after && staged_pages > 0);
+    bool board_mismatch = false;
     if (!slipped && state == STATE_RUNNING && want_flash) {
         if (!cj->has_ccfg_mac) {
             blocked_for_repair = true;
             s_len += (size_t)snprintf(summary + s_len, sizeof summary - s_len,
                                       "%sCCFG MAC missing/corrupt — use One-Click Repair before flashing",
                                       s_len ? "; " : "");
+        } else if (active_model[0] && staged_model[0] && strcmp(active_model, staged_model) != 0 && !prov_force_board) {
+            board_mismatch = true;
+            s_len += (size_t)snprintf(summary + s_len, sizeof summary - s_len,
+                                      "%sboard mismatch (sensor is %s, staged is %s) — flash skipped",
+                                      s_len ? "; " : "", active_model, staged_model);
         } else {
             uint32_t target = staged_pages + (staged_wipe_nv ? 1u : 0u);
             xSemaphoreTake(lock, portMAX_DELAY);
@@ -1408,7 +1687,7 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
 
     run_phase = PHASE_NONE;
     done_seq++;
-    state = STATE_DONE;
+    state = board_mismatch ? STATE_ERROR : STATE_DONE;
     snprintf(status_msg, sizeof status_msg, "%s: %s. Lift probes!%s", active_mac, summary[0] ? summary : "done",
              blocked_for_repair ? " (Repair needed)" : "");
     xSemaphoreGive(lock);
@@ -1666,6 +1945,18 @@ static void run_sbl_session(const sblprobe_result_t *map)
         s_len += (size_t)snprintf(summary + s_len, sizeof summary - s_len, "backup skipped (known)");
     }
 
+    // Identify sensor board & current firmware (OWSI/OWSB or Stock Page 0 SHA-256)
+    if (ok && state == STATE_RUNNING) {
+        char det_model[16] = "", det_fw[40] = "", det_p0[17] = "";
+        detect_firmware_info(detect_read_sbl_cb, &sbl, det_model, sizeof det_model, det_fw, sizeof det_fw, det_p0,
+                             sizeof det_p0);
+        xSemaphoreTake(lock, portMAX_DELAY);
+        snprintf(active_model, sizeof active_model, "%s", det_model);
+        snprintf(active_fw_info, sizeof active_fw_info, "%s", det_fw);
+        snprintf(active_p0_hash, sizeof active_p0_hash, "%s", det_p0);
+        xSemaphoreGive(lock);
+    }
+
     // --- Phase 2: Safe Auto-Fix (program-only CCFG MAC fill from page 29) ---
     if (ok && state == STATE_RUNNING && !has_ccfg_mac) {
         bool allow_fix = (cur_mode == CJTAG_MODE_PROVISION && prov_auto_fix) ||
@@ -1686,12 +1977,18 @@ static void run_sbl_session(const sblprobe_result_t *map)
     // --- Phase 3: Flash Staged Image ---
     bool want_flash =
         (cur_mode == CJTAG_MODE_FLASH) || (cur_mode == CJTAG_MODE_PROVISION && prov_flash_staged && staged_pages > 0);
+    bool board_mismatch = false;
     if (ok && state == STATE_RUNNING && want_flash) {
         if (!has_ccfg_mac) {
             blocked_for_repair = true;
             s_len +=
                 (size_t)snprintf(summary + s_len, sizeof summary - s_len,
                                  "%sCCFG MAC missing/corrupt — switch to cJTAG & One-Click Repair", s_len ? "; " : "");
+        } else if (active_model[0] && staged_model[0] && strcmp(active_model, staged_model) != 0 && !prov_force_board) {
+            board_mismatch = true;
+            s_len += (size_t)snprintf(summary + s_len, sizeof summary - s_len,
+                                      "%sboard mismatch (sensor is %s, staged is %s) — flash skipped",
+                                      s_len ? "; " : "", active_model, staged_model);
         } else {
             uint32_t target = staged_pages + (staged_wipe_nv ? 1u : 0u);
             xSemaphoreTake(lock, portMAX_DELAY);
@@ -1767,7 +2064,7 @@ static void run_sbl_session(const sblprobe_result_t *map)
 
     run_phase = PHASE_NONE;
     done_seq++;
-    state = STATE_DONE;
+    state = board_mismatch ? STATE_ERROR : STATE_DONE;
     snprintf(status_msg, sizeof status_msg, "%s (SBL): %s. Lift probes!%s", active_mac, summary[0] ? summary : "done",
              blocked_for_repair ? " (Repair needed)" : "");
     xSemaphoreGive(lock);
@@ -2092,6 +2389,7 @@ void cjtag_task_start(void)
     }
     history_load();
     dump_slots_scan();
+    stage_load();
     xTaskCreate(task, "cjtag", 8192, NULL, 6, NULL);
 }
 
@@ -2147,10 +2445,21 @@ bool cjtag_task_stage_begin(bool wipe_nv, bool fix_ccfg_mac, bool require_identi
     }
     staged_bytes = 0;
     staged_pages = 0;
+    staged_name[0] = '\0';
     staged_wipe_nv = wipe_nv;
     staged_fix_ccfg_mac = fix_ccfg_mac;
     xSemaphoreGive(lock);
     return true;
+}
+
+void cjtag_task_stage_set_name(const char *name)
+{
+    if (!lock || !name) {
+        return;
+    }
+    xSemaphoreTake(lock, portMAX_DELAY);
+    snprintf(staged_name, sizeof staged_name, "%s", name);
+    xSemaphoreGive(lock);
 }
 
 bool cjtag_task_stage_feed(const uint8_t *data, size_t len)
@@ -2189,6 +2498,12 @@ bool cjtag_task_stage_end(bool rx_ok, cjtag_transport_t transport, bool auto_arm
     }
 
     staged_pages = (uint32_t)((staged_bytes + CJTAG_PAGE - 1u) / CJTAG_PAGE);
+    {
+        char dummy_fw[40] = "";
+        detect_firmware_info(detect_read_stage_cb, NULL, staged_model, sizeof staged_model, dummy_fw, sizeof dummy_fw,
+                             NULL, 0);
+    }
+    stage_save_hdr_locked();
     if (auto_arm) {
         total_pages_target = staged_pages + (staged_wipe_nv ? 1u : 0u);
         pages_done_mask = 0;
@@ -2210,8 +2525,13 @@ bool cjtag_task_stage_end(bool rx_ok, cjtag_transport_t transport, bool auto_arm
                  (unsigned)staged_bytes, staged_pages, staged_wipe_nv ? " + NV wipe" : "");
         snprintf(msg, msg_cap, "%s", status_msg);
     } else {
-        snprintf(msg, msg_cap, "Staged %u B (%" PRIu32 " pages%s) — ready for One-Shot Provision",
-                 (unsigned)staged_bytes, staged_pages, staged_wipe_nv ? " + NV wipe" : "");
+        // If already armed in One-Shot Provision, automatically enable flashing the newly staged image
+        if (state == STATE_ARMED && mode == CJTAG_MODE_PROVISION) {
+            prov_flash_staged = true;
+        }
+        snprintf(msg, msg_cap, "Staged %s%s%u B (%" PRIu32 " pages%s) — persisted across reboots",
+                 staged_name[0] ? staged_name : "", staged_name[0] ? " · " : "", (unsigned)staged_bytes, staged_pages,
+                 staged_wipe_nv ? " + NV wipe" : "");
     }
     xSemaphoreGive(lock);
     return true;
@@ -2226,13 +2546,18 @@ void cjtag_task_stage_clear(void)
     if (state != STATE_RUNNING && !task_busy) {
         staged_bytes = 0;
         staged_pages = 0;
+        staged_name[0] = '\0';
+        staged_model[0] = '\0';
         stage_erased = false;
+        if (ensure_part()) {
+            (void)esp_partition_erase_range(page_part, STAGE_HDR_OFF, CJTAG_PAGE);
+        }
     }
     xSemaphoreGive(lock);
 }
 
 bool cjtag_task_arm_provision(cjtag_transport_t transport, bool auto_fix, bool force_dump, bool flash_staged,
-                              bool wipe_nv, char *msg, size_t msg_cap)
+                              bool wipe_nv, bool force_board, char *msg, size_t msg_cap)
 {
     if (!lock) {
         lock = xSemaphoreCreateMutex();
@@ -2256,6 +2581,7 @@ bool cjtag_task_arm_provision(cjtag_transport_t transport, bool auto_fix, bool f
     prov_auto_fix = auto_fix;
     prov_force_dump = force_dump;
     prov_flash_staged = flash_staged;
+    prov_force_board = force_board;
     staged_wipe_nv = wipe_nv;
     touch_streak = 0;
     need_lift = false;
@@ -2756,9 +3082,14 @@ size_t cjtag_task_json(char *out, size_t cap)
         lock = xSemaphoreCreateMutex();
     }
     xSemaphoreTake(lock, portMAX_DELAY);
-    char mac_js[24], msg_js[480];
+    char mac_js[24], msg_js[480], sname_js[96], smodel_js[32], amodel_js[32], afw_js[64], ap0_js[32];
     json_str(mac_js, sizeof mac_js, active_mac);
     json_str(msg_js, sizeof msg_js, status_msg);
+    json_str(sname_js, sizeof sname_js, staged_name);
+    json_str(smodel_js, sizeof smodel_js, staged_model);
+    json_str(amodel_js, sizeof amodel_js, active_model);
+    json_str(afw_js, sizeof afw_js, active_fw_info);
+    json_str(ap0_js, sizeof ap0_js, active_p0_hash);
     int r_gpio = (have_sbl_map && saved_sbl_map.r_pad >= 0) ? cfg_sbl_pins[saved_sbl_map.r_pad] : -1;
     int t_gpio = (have_sbl_map && saved_sbl_map.t_pad >= 0) ? cfg_sbl_pins[saved_sbl_map.t_pad] : -1;
     int bd_gpio = (have_sbl_map && saved_sbl_map.backdoor_pad >= 0) ? cfg_sbl_pins[saved_sbl_map.backdoor_pad] : -1;
@@ -2782,11 +3113,12 @@ size_t cjtag_task_json(char *out, size_t cap)
         "\"ieee_mac\":\"%016" PRIX64 "\",\"pages_done\":%" PRIu32 ",\"total_pages\":%" PRIu32 ","
         "\"current_page\":%" PRIu32 ",\"slips\":%" PRIu32 ",\"done_seq\":%" PRIu32 ","
         "\"dump_ready\":%s,\"fcfg1_ready\":%s,\"latest_slot\":%d,"
-        "\"staged_bytes\":%u,\"staged_pages\":%" PRIu32 ",\"staged_wipe_nv\":%s,"
+        "\"staged_bytes\":%u,\"staged_pages\":%" PRIu32 ",\"staged_wipe_nv\":%s,\"staged_name\":%s,\"staged_model\":%s,"
         "\"identified\":%s,\"id_transport\":\"%s\",\"id_tck\":%d,\"id_tms\":%d,"
         "\"history_count\":%u,\"slots_max\":%u,\"pool_used\":%" PRIu32 ",\"pool_total\":%u,"
         "\"health\":{\"valid\":%s,\"mac_source\":\"%s\",\"ccfg_mac_blank\":%s,"
-        "\"sbl_state\":\"%s\",\"backed_up\":%s,\"in_history\":%s,\"cached_slot\":%d},"
+        "\"sbl_state\":\"%s\",\"backed_up\":%s,\"in_history\":%s,\"cached_slot\":%d,"
+        "\"model\":%s,\"fw_info\":%s,\"p0_hash\":%s},"
         "\"dumps\":[",
         state_names[state], mode_names[mode], phase_names[run_phase], tr_names[cfg_transport],
         act_tr_names[active_transport], cfg_pin_a, cfg_pin_b, active_tck, active_tms, cfg_sbl_pins[0], cfg_sbl_pins[1],
@@ -2797,21 +3129,24 @@ size_t cjtag_task_json(char *out, size_t cap)
         have_sbl_map ? saved_sbl_map.chip_id : 0u, mac_js, active_user_id, active_bl_config, active_ieee_mac,
         pages_done_count, total_pages_target, current_page, slip_count, done_seq, latest >= 0 ? "true" : "false",
         latest >= 0 ? "true" : "false", latest, (unsigned)staged_bytes, staged_pages, staged_wipe_nv ? "true" : "false",
-        identified ? "true" : "false", act_tr_names[id_transport], id_tck, id_tms, (unsigned)history_count,
-        (unsigned)STATION_DUMP_SLOTS, pool_used_count_locked(), (unsigned)STATION_POOL_SLOTS,
+        sname_js, smodel_js, identified ? "true" : "false", act_tr_names[id_transport], id_tck, id_tms,
+        (unsigned)history_count, (unsigned)STATION_DUMP_SLOTS, pool_used_count_locked(), (unsigned)STATION_POOL_SLOTS,
         active_health.valid ? "true" : "false", mac_src, active_health.ccfg_mac_blank ? "true" : "false",
         sbl_st_names[active_health.sbl_state], backed_up ? "true" : "false",
-        active_health.in_history ? "true" : "false", active_health.cached_slot);
+        active_health.in_history ? "true" : "false", active_health.cached_slot, amodel_js, afw_js, ap0_js);
 
     bool first = true;
-    for (int i = 0; i < (int)STATION_DUMP_SLOTS && n + 128 < cap; i++) {
+    for (int i = 0; i < (int)STATION_DUMP_SLOTS && n + 160 < cap; i++) {
         if (!dump_slots[i].valid) {
             continue;
         }
+        char dm_js[32], dfw_js[48];
+        json_str(dm_js, sizeof dm_js, dump_slots[i].model);
+        json_str(dfw_js, sizeof dfw_js, dump_slots[i].fw_info);
         n += (size_t)snprintf(out + n, cap - n,
                               "%s{\"slot\":%d,\"mac\":\"%s\",\"ieee_mac\":\"%016" PRIX64
-                              "\",\"exported\":%s,\"seq\":%" PRIu32 "}",
-                              first ? "" : ",", i, dump_slots[i].mac, dump_slots[i].ieee_mac,
+                              "\",\"model\":%s,\"fw_info\":%s,\"exported\":%s,\"seq\":%" PRIu32 "}",
+                              first ? "" : ",", i, dump_slots[i].mac, dump_slots[i].ieee_mac, dm_js, dfw_js,
                               dump_slots[i].exported ? "true" : "false", dump_slots[i].seq);
         first = false;
     }

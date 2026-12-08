@@ -1,8 +1,9 @@
 idf_component_register(SRCS "main.c" "settings.c" "net.c" "contact.c" "relay_task.c" "web.c" "rig_task.c" "cjtag_task.c"
+                            "ows_fetch.c"
                        INCLUDE_DIRS "."
                        EMBED_TXTFILES "../../web/index.html"  # the page shared with the ESP8266 build
-                       REQUIRES ows_core nvs_flash esp_wifi esp_netif esp_event esp_http_server app_update
-                                esp_partition esp_driver_uart esp_driver_gpio esp_timer esp_adc mbedtls)
+                       REQUIRES ows_core nvs_flash esp_wifi esp_netif esp_event esp_http_server esp_http_client
+                                app_update esp_partition esp_driver_uart esp_driver_gpio esp_timer esp_adc mbedtls)
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wall -Wextra -Werror)  # as the rest of our C
 
 # the OpenWyzeSense gateway image the relay carries for its contact (#76, gateway_image.py),

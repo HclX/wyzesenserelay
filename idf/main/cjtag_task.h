@@ -40,6 +40,8 @@ typedef struct {
     uint32_t user_id;
     uint32_t bl_config;
     char mac[9];
+    char model[16];
+    char fw_info[32];
     uint16_t page_slot[CJTAG_TOTAL_PAGES];
 } station_dump_info_t;
 
@@ -49,6 +51,7 @@ void cjtag_task_start(void);
 // If auto_arm is true, arms CJTAG_MODE_FLASH (legacy 2-step flow); if false, keeps it staged for One-Shot Provision.
 bool cjtag_task_stage_begin(bool wipe_nv, bool fix_ccfg_mac, bool require_identified, char *err, size_t err_cap);
 bool cjtag_task_stage_feed(const uint8_t *data, size_t len);
+void cjtag_task_stage_set_name(const char *name);
 bool cjtag_task_stage_end(bool rx_ok, cjtag_transport_t transport, bool auto_arm, char *msg, size_t msg_cap);
 void cjtag_task_stage_clear(void);
 
@@ -57,7 +60,7 @@ bool cjtag_task_arm(cjtag_mode_t mode, cjtag_transport_t transport, char *msg, s
 
 // Arm One-Shot Provision mode (single probe touch: identify -> dump if needed -> safe auto-fix -> flash if staged).
 bool cjtag_task_arm_provision(cjtag_transport_t transport, bool auto_fix, bool force_dump, bool flash_staged,
-                              bool wipe_nv, char *msg, size_t msg_cap);
+                              bool wipe_nv, bool force_board, char *msg, size_t msg_cap);
 
 // Arm One-Click Repair mode (cJTAG only: backup if needed -> repair CCFG MAC / SBL -> optional flash).
 // target_mac: 8-char hex MAC, "FCFG1" (derive from FCFG1 mac_lo), or NULL/"" (keep or use page-29 MAC).

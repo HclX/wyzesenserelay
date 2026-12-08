@@ -184,7 +184,18 @@ tr:last-child td{border-bottom:0}
 <option value=ws>2 probes: W/S check (single-step only)</option>
 </select>
 <div id=cjpwrwarn class=warnbox hidden></div>
-<label>Target firmware (.bin, pages 0–29, optional)</label>
+<label>Fetch directly from OpenWyzeSense GitHub Release</label>
+<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+<select id=cjrelsensor style="flex:1;min-width:140px">
+<option value=contact-v1>contact-v1 (Wyze v1 contact)</option>
+<option value=motion-v1>motion-v1 (Wyze v1 motion)</option>
+<option value=leak-v2>leak-v2 (Wyze v2 leak)</option>
+<option value=climate-v2>climate-v2 (Wyze v2 climate)</option>
+</select>
+<input type=text id=cjrelver placeholder="latest" style="width:92px;flex:none">
+<button class="btn ghost" id=cjrelbtn style="margin:0;padding:7px 12px">Fetch &amp; Stage</button>
+</div>
+<label>Or upload local firmware (.bin, pages 0–29)</label>
 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
 <input type=file id=cjfile accept=".bin" style="flex:1;min-width:180px">
 <button class="btn ghost" id=cjstagebtn style="margin:0;padding:7px 12px">Stage</button>
@@ -193,6 +204,7 @@ tr:last-child td{border-bottom:0}
 <label class=check><input type=checkbox id=cjautofix checked>Auto-fix safe CCFG issues (no page erase)</label>
 <label class=check><input type=checkbox id=cjwipe>Wipe NV page 30 (0x1E000) when flashing</label>
 <label class=check><input type=checkbox id=cjforcedump>Force fresh dump even if sensor is in NVS history</label>
+<label class=check><input type=checkbox id=cjforceboard>Allow flashing even if detected board differs from staged image</label>
 <label class=check><input type=checkbox id=cjsound checked>Audio cues (lock, page ticks, slip, done)</label>
 <div class=btns style="margin-top:14px">
 <button class=btn id=cjarmprov>Arm One-Shot Provision</button>
@@ -228,7 +240,7 @@ tr:last-child td{border-bottom:0}
 <button class="btn ghost" id=cjclrall disabled>Clear All</button>
 </div>
 <div id=cjdmptblwrap hidden style="overflow-x:auto;margin-top:10px">
-<table><thead><tr><th>Slot</th><th>MAC</th><th>IEEE MAC</th><th>Status</th><th></th></tr></thead>
+<table><thead><tr><th>Slot</th><th>MAC</th><th>Type / FW</th><th>Status</th><th></th></tr></thead>
 <tbody id=cjdmptbl></tbody></table>
 </div>
 <p class=hint id=cjdmpempty>No dumps cached in ESP32 flash.</p>
@@ -266,7 +278,16 @@ tr:last-child td{border-bottom:0}
 <p class=note>The relay's build, <code id=fwhint>firmware.bin</code>. It carries the gateway firmware for the
 contact board: after its restart the relay checks the contact and updates it unless startup auto-sync is paused
 (paired sensors stay).</p>
-<label>Image</label><input type=file id=fwfile accept=".bin">
+<div id=fwonline style="margin-bottom:12px;padding-bottom:12px;border-bottom:1px solid var(--line)">
+<label style="margin-top:0">Online update from GitHub Release</label>
+<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+<input type=text id=fwrelver placeholder="latest" style="width:100px;flex:none">
+<button class="btn ghost" id=fwchk style="margin:0;padding:7px 12px">Check release</button>
+<button class=btn id=fwrelgo style="margin:0;padding:7px 12px" hidden>Install &amp; restart</button>
+</div>
+<div class=hint id=fwrelinfo></div>
+</div>
+<label>Or upload local image</label><input type=file id=fwfile accept=".bin">
 <dl id=fwinfo hidden style="margin-top:10px"><dt>Relay</dt><dd id=fwrelay>–</dd><dt>Gateway</dt><dd id=fwgw>–</dd></dl>
 <button class=btn id=fwgo>Update and restart</button>
 <div class=prog id=fwprog><i></i></div><div class=msg id=fwmsg></div></div>
@@ -410,7 +431,7 @@ async function poll(){if(busy)return;try{const r=await fetch('/api/status',{cach
 devName=s.name||'';
 const role=s.role==2?2:0,relayOnly=role!=2||s.chip=='ESP8266',stationOnly=role==2,
 title=s.name+' · '+s.chip+(s.board?' ('+s.board+')':'');
-$('probetab').hidden=relayOnly;$('rolewrap').hidden=s.chip=='ESP8266';
+$('probetab').hidden=relayOnly;$('rolewrap').hidden=s.chip=='ESP8266';$('fwonline').hidden=s.chip=='ESP8266';
 if(relayOnly&&!$('probe').hidden)document.querySelector('nav button[data-tab=status]').click();
 setText($('name'),title);document.title=title;
 setText($('where'),(s.ip?s.ip+(s.mdns?' · '+s.mdns:''):'not on Wi-Fi')+(s.ap?' · setup access point '+s.name+' up':''));
@@ -456,6 +477,24 @@ $('fwfile').onchange=async()=>{const f=$('fwfile').files[0];$('fwinfo').hidden=!
 const b=new Uint8Array(await f.arrayBuffer());const r=find(b,'OWS-RELAY-'+'VERSION:');
 $('fwrelay').textContent=r<0?'not a relay image of ours':txt(b,r+18,48);const g=findBi(b,true);
 $('fwgw').textContent=g<0?'none':txt(b,g+76,40)+' · '+Array.from(b.slice(g+8,g+16),x=>x.toString(16).padStart(2,'0')).join('').slice(0,8)};
+let fwRelCache=null;
+$('fwchk').onclick=async()=>{const v=$('fwrelver').value.trim(),b=$('fwchk');
+b.disabled=true;$('fwrelgo').hidden=true;setText($('fwrelinfo'),'Checking GitHub Releases…');
+try{const r=await fetch('/ota/check'+(v?'?version='+encodeURIComponent(v):''),{cache:'no-store'});
+if(!r.ok)throw new Error((await r.text()).trim()||('HTTP '+r.status));
+const d=await r.json();fwRelCache=d;
+setText($('fwrelinfo'),'Release '+d.latest+' ('+d.file+', '+Math.round(d.size/1024)+' KB) · current: '+d.current+
+(d.unexported_dumps?' · Warning: '+d.unexported_dumps+' unexported dump(s) will be cleared by OTA!':''));
+$('fwrelgo').hidden=false;setText($('fwrelgo'),'Install '+d.latest+' & restart')}
+catch(e){setText($('fwrelinfo'),'Check failed: '+e.message)}finally{b.disabled=false}};
+$('fwrelgo').onclick=async()=>{const v=$('fwrelver').value.trim()||(fwRelCache?fwRelCache.latest:'');
+if(fwRelCache&&fwRelCache.unexported_dumps&&!confirm('You have '+fwRelCache.unexported_dumps+' unexported sensor dump(s) in the inactive OTA partition.\nOTA will overwrite them! Export them on the Probe tab first, or click OK to continue anyway.'))return;
+const b=$('fwrelgo');b.disabled=true;busy=true;showMsg($('fwmsg'),true,'Downloading & verifying '+(v||'latest')+' over HTTPS…');
+try{const r=await fetch('/ota/release'+(v?'?version='+encodeURIComponent(v):''),{method:'POST'});
+const t=(await r.text()).trim()||('HTTP '+r.status);showMsg($('fwmsg'),r.ok,t);
+if(r.ok){$('fwmsg').textContent+=' — waiting for it to come back…';
+setTimeout(function back(){fetch('/api/status').then(()=>location.reload(),()=>setTimeout(back,2000))},6000)}
+else{busy=false;b.disabled=false}}catch(e){busy=false;b.disabled=false;showMsg($('fwmsg'),false,'Online OTA failed: '+e.message)}};
 $('fwgo').onclick=()=>upload('/ota','image',$('fwfile').files[0],$('fwprog'),$('fwmsg'),$('fwgo'),()=>{
 $('fwmsg').textContent+=' — waiting for it to come back…';busy=true;
 setTimeout(function back(){fetch('/api/status').then(()=>location.reload(),()=>setTimeout(back,2000))},6000)});
@@ -490,7 +529,7 @@ $('setupform').onsubmit=async e=>{e.preventDefault();const b=new URLSearchParams
 b.set('url',bridgeUrl(b.get('url')));['ssid','token'].forEach(k=>b.set(k,b.get(k).trim()));
 $('setupmsg').className='msg';$('setupmsg').textContent='Saving…';try{const r=await fetch('/setup',{method:'POST',body:b});
 showMsg($('setupmsg'),r.ok,(await r.text()).trim())}catch(_){showMsg($('setupmsg'),true,'Saved; restarting.')}};
-let actx=null,cjLastState='idle',cjLastPage=0,cjLastDoneSeq=0,cjPinsFilled=false,cjBenchOn=false,cjDumpsKey='';
+let actx=null,cjLastState='idle',cjLastPage=0,cjLastDoneSeq=0,cjPinsFilled=false,cjBenchOn=false,cjDumpsKey='',cjLastModelKey='';
 function tone(freq,ms,delayMs,type){if(!$('cjsound').checked)return;try{
 if(!actx)actx=new(window.AudioContext||window.webkitAudioContext)();if(actx.state=='suspended')actx.resume();
 const o=actx.createOscillator(),g=actx.createGain(),t0=actx.currentTime+(delayMs||0)/1000;
@@ -510,7 +549,7 @@ $('cjexpall').disabled=!n;$('cjclrexp').disabled=!exp;$('cjclrall').disabled=!n;
 $('cjdmptblwrap').hidden=!n;$('cjdmpempty').hidden=!!n;
 const key=JSON.stringify(list);if(key==cjDumpsKey)return;cjDumpsKey=key;
 $('cjdmptbl').innerHTML=list.slice().sort((a,b)=>b.seq-a.seq).map(d=>
-'<tr><td>#'+(d.slot+1)+'</td><td><code>'+esc(d.mac)+'</code></td><td><code>'+esc(d.ieee_mac)+'</code></td><td>'+
+'<tr><td>#'+(d.slot+1)+'</td><td><code>'+esc(d.mac)+'</code></td><td>'+esc((d.model?d.model+' · ':'')+(d.fw_info||d.ieee_mac))+'</td><td>'+
 (d.exported?'<span style="color:var(--ok)">Exported</span>':'<span style="color:var(--warn)"><b>New</b></span>')+
 '</td><td><button class="btn ghost cjdlone" data-slot="'+d.slot+'" data-mac="'+esc(d.mac)+'" style="margin:0;padding:4px 8px;font-size:12px">.tar</button></td></tr>').join('')}
 async function pollCjtag(){if($('probe').hidden&&cjLastState=='idle')return;try{
@@ -545,15 +584,19 @@ setText($('cjmac'),c.mac||'–');
 const h=c.health||{};
 if(h.valid){
 const parts=[];
+if(h.model||h.fw_info)parts.push((h.model?h.model+' · ':'')+(h.fw_info||''));
 parts.push(h.mac_source=='ccfg'?'MAC: CCFG OK':h.mac_source=='page29'?'MAC: Page 29 only (blank CCFG)':
 h.mac_source=='none'?'MAC: MISSING (blank)':'MAC: CORRUPT');
 parts.push(h.sbl_state=='ok'?'SBL: ON':h.sbl_state=='enable_no_erase'?'SBL: OFF (1→0 fixable)':'SBL: OFF (needs erase)');
 parts.push(h.in_history?'Backed up (NVS)':h.cached_slot>=0?'Cached (slot #'+(h.cached_slot+1)+')':'Not backed up');
 setText($('cjhealth'),parts.join(' · '));
+const mk=c.mac+':'+(h.model||'');
+if(h.model&&mk!=cjLastModelKey&&['contact-v1','motion-v1','leak-v2','climate-v2'].includes(h.model)){
+cjLastModelKey=mk;$('cjrelsensor').value=h.model}
 const needRep=(h.mac_source!='ccfg'||h.sbl_state!='ok');
 $('cjrepdiag').hidden=!needRep;
 if(needRep){$('cjrepdiag').className='warnbox';
-$('cjrepdiag').innerHTML='<b>Attention needed for '+esc(c.mac)+':</b> '+esc(parts.slice(0,2).join(' · '))+'. Use <b>Arm One-Click Repair</b> below.'}}
+$('cjrepdiag').innerHTML='<b>Attention needed for '+esc(c.mac)+':</b> '+esc(parts.join(' · '))+'. Use <b>Arm One-Click Repair</b> below.'}}
 else{setText($('cjhealth'),'–');$('cjrepdiag').hidden=true}
 setText($('cjpins'),withWire(c.tck_pin>=0?'cJTAG: TCKC = GPIO'+c.tck_pin+' · TMSC = GPIO'+c.tms_pin:
 tr=='sbl2'||tr=='sbl'?'SBL: GPIO'+c.pin_a+' / GPIO'+c.pin_b+' (T/R auto)':
@@ -562,7 +605,7 @@ const m=c.sbl_map;
 setText($('cjsblmap'),m&&m.found?withWire(('R=pad '+m.r_pad+' (GPIO'+m.r_gpio+') · T=pad '+m.t_pad+' (GPIO'+m.t_gpio+') · BD=pad '+m.backdoor_pad+' (GPIO'+m.backdoor_gpio+') · chip '+m.chip_id)):'–');
 setText($('cjpages'),c.pages_done+' / '+c.total_pages+' pages ('+pct+'%)'+(c.slips?' · '+c.slips+' slip(s)':''));
 setText($('cjchip'),c.mac?('USER_ID '+c.user_id+' · BL_CONFIG '+c.bl_config+' · IEEE '+c.ieee_mac):'–');
-setText($('cjstaged'),c.staged_pages?(c.staged_bytes+' B ('+c.staged_pages+' pages'+(c.staged_wipe_nv?' + NV wipe':'')+')'):'None (dump & inspect only)');
+setText($('cjstaged'),c.staged_pages?((c.staged_name?c.staged_name+' · ':'')+c.staged_bytes+' B ('+c.staged_pages+' pages'+(c.staged_wipe_nv?' + NV wipe':'')+')'):'None (dump & inspect only)');
 $('cjstageclr').hidden=!c.staged_pages;
 setText($('cjhistcnt'),c.history_count||0);
 if(c.slots_max)setText($('cjdmpmax'),c.slots_max);
@@ -579,15 +622,22 @@ $('cjtrans').onchange=()=>{updatePwrWarn();pollCjtag()};
 $('cjbench').onclick=async()=>{const want=cjBenchOn?0:1;
 const r=await fetch('/cjtag/power?on='+want,{method:'POST'});const t=(await r.text()).trim();
 showMsg($('cjmsg'),r.ok,withWire(t));pollCjtag()};
+$('cjrelbtn').onclick=async()=>{
+const s=$('cjrelsensor').value,v=$('cjrelver').value.trim();
+const b=$('cjrelbtn');b.disabled=true;showMsg($('cjmsg'),true,'Fetching '+s+' ('+(v||'latest')+') from GitHub Release…');
+try{const q='sensor='+encodeURIComponent(s)+(v?'&version='+encodeURIComponent(v):'')+($('cjwipe').checked?'&nv=wipe':'');
+const r=await fetch('/cjtag/stage_release?'+q,{method:'POST'});
+showMsg($('cjmsg'),r.ok,(await r.text()).trim()||('HTTP '+r.status));pollCjtag()}
+catch(e){showMsg($('cjmsg'),false,'Release fetch failed: '+e.message)}finally{b.disabled=false}};
 $('cjstagebtn').onclick=()=>{const f=$('cjfile').files[0];
 if(!f){showMsg($('cjmsg'),false,'Pick a CC1310 .bin file first.');return}
-const q='arm=0'+($('cjwipe').checked?'&nv=wipe':'');
+const q='arm=0&name='+encodeURIComponent(f.name.slice(0,60))+($('cjwipe').checked?'&nv=wipe':'');
 upload('/cjtag/stage?'+q,'image',f,$('cjprog'),$('cjmsg'),$('cjstagebtn'),()=>pollCjtag())};
 $('cjstageclr').onclick=async()=>{const r=await fetch('/cjtag/stage?clear=1',{method:'POST'});
 showMsg($('cjmsg'),r.ok,(await r.text()).trim());pollCjtag()};
 $('cjarmprov').onclick=async()=>{tone(520,60,0,'sine');
 const q=cjQuery()+'&auto_fix='+($('cjautofix').checked?1:0)+'&force_dump='+($('cjforcedump').checked?1:0)+
-'&flash=1'+($('cjwipe').checked?'&nv=wipe':'');
+'&flash=1'+($('cjwipe').checked?'&nv=wipe':'')+($('cjforceboard').checked?'&force_board=1':'');
 const r=await fetch('/cjtag/provision?'+q,{method:'POST'});const t=(await r.text()).trim();
 showMsg($('cjmsg'),r.ok,withWire(t));if(r.ok){cjLastState='armed';cjLastPage=0;pollCjtag()}};
 $('cjrepfcfg').onclick=()=>{$('cjrepmac').value='FCFG1'};
