@@ -19,6 +19,7 @@
 #include "http_auth.h"
 #include "multipart.h"
 #include "net.h"
+#include "ows_fetch.h"
 #include "relay_task.h"
 #include "rig_task.h"
 #include "settings.h"
@@ -908,8 +909,9 @@ static esp_err_t cjtag_provision_post(httpd_req_t *req)
     bool force_dump = (httpd_query_key_value(query, "force_dump", v, sizeof v) == ESP_OK && v[0] == '1');
     bool flash_staged = !(httpd_query_key_value(query, "flash", v, sizeof v) == ESP_OK && v[0] == '0');
     bool wipe_nv = (httpd_query_key_value(query, "nv", v, sizeof v) == ESP_OK && !strcmp(v, "wipe"));
+    bool force_board = (httpd_query_key_value(query, "force_board", v, sizeof v) == ESP_OK && v[0] == '1');
     cjtag_transport_t tr = parse_transport(tr_s);
-    if (!cjtag_task_arm_provision(tr, auto_fix, force_dump, flash_staged, wipe_nv, msg, sizeof msg)) {
+    if (!cjtag_task_arm_provision(tr, auto_fix, force_dump, flash_staged, wipe_nv, force_board, msg, sizeof msg)) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, msg);
     }
     return httpd_resp_sendstr(req, msg);
@@ -971,7 +973,8 @@ static esp_err_t cjtag_stage_post(httpd_req_t *req)
     if (!require_auth(req) || refused_station_disabled(req)) {
         return ESP_OK;
     }
-    char query[160] = "", nv[8] = "", fix_mac[8] = "", tr_s[16] = "", arm_s[8] = "", clear_s[8] = "", msg[160] = "";
+    char query[256] = "", nv[8] = "", fix_mac[8] = "", tr_s[16] = "", arm_s[8] = "", clear_s[8] = "", name_s[64] = "",
+         msg[160] = "";
     httpd_req_get_url_query_str(req, query, sizeof query);
     if (httpd_query_key_value(query, "clear", clear_s, sizeof clear_s) == ESP_OK && clear_s[0] == '1') {
         cjtag_task_stage_clear();
@@ -984,15 +987,37 @@ static esp_err_t cjtag_stage_post(httpd_req_t *req)
     httpd_query_key_value(query, "nv", nv, sizeof nv);
     httpd_query_key_value(query, "fix_mac", fix_mac, sizeof fix_mac);
     httpd_query_key_value(query, "transport", tr_s, sizeof tr_s);
+    httpd_query_key_value(query, "name", name_s, sizeof name_s);
     bool auto_arm = !(httpd_query_key_value(query, "arm", arm_s, sizeof arm_s) == ESP_OK && arm_s[0] == '0');
     cjtag_transport_t tr = parse_transport(tr_s);
     if (!cjtag_task_stage_begin(!strcmp(nv, "wipe"), !strcmp(fix_mac, "1"), auto_arm, msg, sizeof msg)) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, msg);
     }
+    if (name_s[0]) {
+        cjtag_task_stage_set_name(name_s);
+    }
     bool rx_ok = receive(req, "image", to_cjtag_stage, NULL);
     if (!cjtag_task_stage_end(rx_ok, tr, auto_arm, msg, sizeof msg)) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, msg);
     }
+    return httpd_resp_sendstr(req, msg);
+}
+
+static esp_err_t cjtag_stage_release_post(httpd_req_t *req)
+{
+    if (!require_auth(req) || refused_station_disabled(req)) {
+        return ESP_OK;
+    }
+    char query[160] = "", sensor[24] = "", version[24] = "", nv[8] = "", msg[200] = "";
+    httpd_req_get_url_query_str(req, query, sizeof query);
+    httpd_query_key_value(query, "sensor", sensor, sizeof sensor);
+    httpd_query_key_value(query, "version", version, sizeof version);
+    httpd_query_key_value(query, "nv", nv, sizeof nv);
+    if (!ows_fetch_stage_release(sensor, version, !strcmp(nv, "wipe"), msg, sizeof msg)) {
+        ESP_LOGW(TAG, "stage_release failed: %s", msg);
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, msg);
+    }
+    ESP_LOGI(TAG, "%s", msg);
     return httpd_resp_sendstr(req, msg);
 }
 
@@ -1260,6 +1285,43 @@ static bool to_ota(void *ctx, const uint8_t *data, size_t len)
     return esp_ota_write(*(esp_ota_handle_t *)ctx, data, len) == ESP_OK;
 }
 
+static esp_err_t ota_check_get(httpd_req_t *req)
+{
+    char query[64] = "", version[24] = "", err[160] = "";
+    httpd_req_get_url_query_str(req, query, sizeof query);
+    httpd_query_key_value(query, "version", version, sizeof version);
+    relay_release_info_t info;
+    if (!ows_fetch_check_relay_release(version, &info, err, sizeof err)) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, err);
+    }
+    int unexp = (settings.role == ROLE_STATION) ? cjtag_task_unexported_count() : 0;
+    char out[384], cur[64];
+    js(cur, sizeof cur, OWS_RELAY_VERSION);
+    snprintf(out, sizeof out,
+             "{\"current\":%s,\"latest\":\"%s\",\"file\":\"%s\",\"size\":%u,\"sha256\":\"%s\",\"unexported_dumps\":%d}",
+             cur, info.version, info.file, (unsigned)info.size, info.sha256, unexp);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, out);
+}
+
+static esp_err_t ota_release_post(httpd_req_t *req)
+{
+    if (!require_auth(req) || refused_busy(req)) {
+        return ESP_OK;
+    }
+    char query[64] = "", version[24] = "", msg[200] = "";
+    httpd_req_get_url_query_str(req, query, sizeof query);
+    httpd_query_key_value(query, "version", version, sizeof version);
+    if (!ows_fetch_ota_relay_release(version, msg, sizeof msg)) {
+        ESP_LOGW(TAG, "online OTA failed: %s", msg);
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, msg);
+    }
+    ESP_LOGI(TAG, "%s", msg);
+    httpd_resp_sendstr(req, msg);
+    xTaskCreate(restart_soon, "restart", 2048, NULL, 5, NULL);
+    return ESP_OK;
+}
+
 static esp_err_t ota_post(httpd_req_t *req)
 {
     if (!require_auth(req) || refused_busy(req)) {
@@ -1285,7 +1347,7 @@ static esp_err_t ota_post(httpd_req_t *req)
 void web_start(void)
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.stack_size = 8192;
+    cfg.stack_size = 12288;
     cfg.recv_wait_timeout = 30;
     cfg.max_uri_handlers = 40;
     httpd_handle_t h;
@@ -1305,6 +1367,8 @@ void web_start(void)
         {.uri = "/contact/nv", .method = HTTP_GET, .handler = contact_nv_get},
         {.uri = "/contact/nv", .method = HTTP_POST, .handler = contact_nv_post},
         {.uri = "/ota", .method = HTTP_POST, .handler = ota_post},
+        {.uri = "/ota/check", .method = HTTP_GET, .handler = ota_check_get},
+        {.uri = "/ota/release", .method = HTTP_POST, .handler = ota_release_post},
         {.uri = "/api/rig", .method = HTTP_GET, .handler = rig_get},
         {.uri = "/rig", .method = HTTP_POST, .handler = rig_post},
         {.uri = "/contact/console", .method = HTTP_POST, .handler = contact_console_post},
@@ -1320,6 +1384,7 @@ void web_start(void)
         {.uri = "/cjtag/provision", .method = HTTP_POST, .handler = cjtag_provision_post},
         {.uri = "/cjtag/repair", .method = HTTP_POST, .handler = cjtag_repair_post},
         {.uri = "/cjtag/stage", .method = HTTP_POST, .handler = cjtag_stage_post},
+        {.uri = "/cjtag/stage_release", .method = HTTP_POST, .handler = cjtag_stage_release_post},
         {.uri = "/cjtag/dump.bin", .method = HTTP_GET, .handler = cjtag_dump_get},
         {.uri = "/cjtag/fcfg1.bin", .method = HTTP_GET, .handler = cjtag_fcfg1_get},
         {.uri = "/cjtag/dump.tar", .method = HTTP_GET, .handler = cjtag_dump_tar_get},
