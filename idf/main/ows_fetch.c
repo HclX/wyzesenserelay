@@ -33,8 +33,11 @@ static uint32_t le32(const uint8_t *p)
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+#define REDIR_LOC_CAP 2048u
+
 typedef struct {
-    char location[512];
+    char *location;
+    size_t cap;
 } redir_ctx_t;
 
 static esp_err_t http_ev_handler(esp_http_client_event_t *evt)
@@ -42,22 +45,30 @@ static esp_err_t http_ev_handler(esp_http_client_event_t *evt)
     if (evt->event_id == HTTP_EVENT_ON_HEADER && evt->user_data && evt->header_key && evt->header_value) {
         if (strcasecmp(evt->header_key, "Location") == 0) {
             redir_ctx_t *rc = (redir_ctx_t *)evt->user_data;
-            snprintf(rc->location, sizeof rc->location, "%s", evt->header_value);
+            if (rc->location && rc->cap) {
+                snprintf(rc->location, rc->cap, "%s", evt->header_value);
+            }
         }
     }
     return ESP_OK;
 }
 
-// Open an HTTPS GET stream, following up to 5 HTTP redirects (GitHub -> objects.githubusercontent.com).
+// Open an HTTPS GET stream, following up to 5 HTTP redirects (GitHub -> release-assets.githubusercontent.com).
 static esp_http_client_handle_t https_open_stream(const char *url, redir_ctx_t *rc, int *status_out, char *err,
                                                   size_t err_cap)
 {
-    memset(rc, 0, sizeof *rc);
+    rc->location = malloc(REDIR_LOC_CAP);
+    rc->cap = rc->location ? REDIR_LOC_CAP : 0;
+    if (!rc->location) {
+        snprintf(err, err_cap, "out of memory for redirect buffer");
+        return NULL;
+    }
+    rc->location[0] = '\0';
     esp_http_client_config_t cfg = {
         .url = url,
         .timeout_ms = 20000,
         .buffer_size = 4096,
-        .buffer_size_tx = 2048,
+        .buffer_size_tx = 3072,
         .crt_bundle_attach = esp_crt_bundle_attach,
         .event_handler = http_ev_handler,
         .user_data = rc,
@@ -66,6 +77,8 @@ static esp_http_client_handle_t https_open_stream(const char *url, redir_ctx_t *
     };
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
     if (!c) {
+        free(rc->location);
+        rc->location = NULL;
         snprintf(err, err_cap, "http client init failed");
         return NULL;
     }
@@ -75,6 +88,8 @@ static esp_http_client_handle_t https_open_stream(const char *url, redir_ctx_t *
         if (e != ESP_OK) {
             snprintf(err, err_cap, "HTTPS connect failed (%s)", esp_err_to_name(e));
             esp_http_client_cleanup(c);
+            free(rc->location);
+            rc->location = NULL;
             return NULL;
         }
         (void)esp_http_client_fetch_headers(c);
@@ -88,9 +103,11 @@ static esp_http_client_handle_t https_open_stream(const char *url, redir_ctx_t *
             continue;
         }
         if (status != 200) {
-            snprintf(err, err_cap, "HTTP %d fetching %s", status, url);
+            snprintf(err, err_cap, "HTTP %d fetching %.80s", status, url);
             esp_http_client_close(c);
             esp_http_client_cleanup(c);
+            free(rc->location);
+            rc->location = NULL;
             return NULL;
         }
         return c;
@@ -98,7 +115,19 @@ static esp_http_client_handle_t https_open_stream(const char *url, redir_ctx_t *
     snprintf(err, err_cap, "too many redirects");
     esp_http_client_close(c);
     esp_http_client_cleanup(c);
+    free(rc->location);
+    rc->location = NULL;
     return NULL;
+}
+
+static void https_close_stream(esp_http_client_handle_t c, redir_ctx_t *rc)
+{
+    if (c) {
+        esp_http_client_close(c);
+        esp_http_client_cleanup(c);
+    }
+    free(rc->location);
+    rc->location = NULL;
 }
 
 static bool http_read_exact(esp_http_client_handle_t c, uint8_t *buf, size_t n)
@@ -140,15 +169,13 @@ static bool https_download_buf(const char *url, uint8_t *buf, size_t cap, size_t
     for (;;) {
         if (total >= cap) {
             snprintf(err, err_cap, "response exceeds %u bytes", (unsigned)cap);
-            esp_http_client_close(c);
-            esp_http_client_cleanup(c);
+            https_close_stream(c, &rc);
             return false;
         }
         int r = esp_http_client_read(c, (char *)buf + total, (int)(cap - total));
         if (r < 0) {
             snprintf(err, err_cap, "HTTPS read error");
-            esp_http_client_close(c);
-            esp_http_client_cleanup(c);
+            https_close_stream(c, &rc);
             return false;
         }
         if (r == 0) {
@@ -156,8 +183,7 @@ static bool https_download_buf(const char *url, uint8_t *buf, size_t cap, size_t
         }
         total += (size_t)r;
     }
-    esp_http_client_close(c);
-    esp_http_client_cleanup(c);
+    https_close_stream(c, &rc);
     *len_out = total;
     return true;
 }
@@ -249,18 +275,27 @@ static bool extract_from_zip(const char *zip_url, const char *want_boot, const c
                 snprintf(err, err_cap, "failed reading stored ZIP entry %s", name);
                 break;
             }
-        } else if (method == 8) {  // DEFLATE
+        } else if (method == 8) {  // DEFLATE (heap-allocated tinfl_decompressor to keep httpd stack small)
             uint8_t *comp = malloc(comp_sz);
-            if (!comp) {
+            tinfl_decompressor *decomp = malloc(sizeof *decomp);
+            if (!comp || !decomp) {
+                free(comp);
+                free(decomp);
                 snprintf(err, err_cap, "out of memory for ZIP entry (%u B)", (unsigned)comp_sz);
                 break;
             }
             bool ok = http_read_exact(c, comp, comp_sz);
-            size_t out_n =
-                ok ? tinfl_decompress_mem_to_mem(dst, uncomp_sz, comp, comp_sz, 0) : TINFL_DECOMPRESS_MEM_TO_MEM_FAILED;
+            tinfl_status st = TINFL_STATUS_FAILED;
+            size_t in_sz = comp_sz, out_sz = uncomp_sz;
+            if (ok) {
+                tinfl_init(decomp);
+                st =
+                    tinfl_decompress(decomp, comp, &in_sz, dst, dst, &out_sz, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+            }
+            free(decomp);
             free(comp);
-            if (!ok || out_n != uncomp_sz) {
-                snprintf(err, err_cap, "deflate decompression failed for %s", name);
+            if (!ok || st != TINFL_STATUS_DONE || out_sz != uncomp_sz) {
+                snprintf(err, err_cap, "deflate decompression failed for %s (st=%d)", name, (int)st);
                 break;
             }
         } else {
@@ -279,8 +314,7 @@ static bool extract_from_zip(const char *zip_url, const char *want_boot, const c
         }
     }
 
-    esp_http_client_close(c);
-    esp_http_client_cleanup(c);
+    https_close_stream(c, &rc);
     if (!got_boot || !got_slot) {
         if (!err[0]) {
             snprintf(err, err_cap, "missing %s in release ZIP", !got_boot ? want_boot : want_slot);
@@ -551,8 +585,7 @@ bool ows_fetch_ota_relay_release(const char *version, char *msg, size_t msg_cap)
 
     uint8_t *buf = malloc(4096);
     if (!buf) {
-        esp_http_client_close(c);
-        esp_http_client_cleanup(c);
+        https_close_stream(c, &rc);
         esp_ota_abort(ota_h);
         snprintf(msg, msg_cap, "out of memory");
         return false;
@@ -583,8 +616,7 @@ bool ows_fetch_ota_relay_release(const char *version, char *msg, size_t msg_cap)
         total += (size_t)r;
     }
     free(buf);
-    esp_http_client_close(c);
-    esp_http_client_cleanup(c);
+    https_close_stream(c, &rc);
 
     uint8_t digest[32];
     mbedtls_sha256_finish(&sha, digest);
