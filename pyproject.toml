@@ -1,6 +1,6 @@
 [project]
 name = "wyzesense-relay"
-version = "0.1.1"
+version = "0.1.2"
 description = "ESP32 and ESP8266 IP relay and provisioning station for Wyze Sense"
 requires-python = ">=3.10"
 dependencies = ["pycryptodome>=3.20", "numpy>=1.26"]
