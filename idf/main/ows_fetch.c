@@ -213,25 +213,27 @@ static bool parse_manifest_version(const char *json, char *ver_out, size_t cap)
     return true;
 }
 
-// Stream-extract boot.bin and slot-a.img from ows-flash-bundle-<v>.zip over HTTPS using ROM miniz (tinfl).
-static bool extract_from_zip(const char *zip_url, const char *want_boot, const char *want_slot, uint8_t *boot_out,
-                             size_t *boot_len, uint8_t *slot_out, size_t *slot_len, char *err, size_t err_cap)
+// Stream-extract ONLY the tiny (~580 B) boot selector binary from ows-flash-bundle-<v>.zip over HTTPS using ROM miniz.
+// (Slot A is fetched uncompressed directly from the standalone ows-ota-sensor-*-slot-a-*.img asset to avoid any 56 KB
+// RAM buffer on classic ESP32.)
+static bool extract_boot_from_zip(const char *zip_url, const char *want_boot, uint8_t *boot_out, size_t *boot_len,
+                                  char *err, size_t err_cap)
 {
     redir_ctx_t rc;
     esp_http_client_handle_t c = https_open_stream(zip_url, &rc, NULL, err, err_cap);
     if (!c) {
         return false;
     }
-    bool got_boot = false, got_slot = false;
+    bool got_boot = false;
     uint8_t lfh[30];
     char name[160];
 
-    while (!got_boot || !got_slot) {
+    while (!got_boot) {
         if (!http_read_exact(c, lfh, sizeof lfh)) {
             break;
         }
         uint32_t sig = le32(lfh);
-        if (sig != 0x04034B50u) {  // end of local file headers (central directory 0x02014B50)
+        if (sig != 0x04034B50u) {
             break;
         }
         uint16_t flags = le16(lfh + 6);
@@ -254,9 +256,7 @@ static bool extract_from_zip(const char *zip_url, const char *want_boot, const c
         }
         name[read_name] = '\0';
 
-        bool is_boot = (strcmp(name, want_boot) == 0);
-        bool is_slot = (strcmp(name, want_slot) == 0);
-        if (!is_boot && !is_slot) {
+        if (strcmp(name, want_boot) != 0) {
             if (!http_skip_exact(c, comp_sz)) {
                 snprintf(err, err_cap, "truncated ZIP entry %s", name);
                 break;
@@ -264,14 +264,12 @@ static bool extract_from_zip(const char *zip_url, const char *want_boot, const c
             continue;
         }
 
-        size_t max_uncomp = is_boot ? MAX_BOOT_SIZE : MAX_SLOT_SIZE;
-        uint8_t *dst = is_boot ? boot_out : slot_out;
-        if (uncomp_sz == 0 || uncomp_sz > max_uncomp || comp_sz > MAX_ZIP_COMP_SIZE) {
-            snprintf(err, err_cap, "ZIP entry %s size out of range (%" PRIu32 " B)", name, uncomp_sz);
+        if (uncomp_sz == 0 || uncomp_sz > MAX_BOOT_SIZE || comp_sz > MAX_BOOT_SIZE) {
+            snprintf(err, err_cap, "ZIP boot entry size out of range (%" PRIu32 " B)", uncomp_sz);
             break;
         }
         if (method == 0) {  // STORED
-            if (comp_sz != uncomp_sz || !http_read_exact(c, dst, uncomp_sz)) {
+            if (comp_sz != uncomp_sz || !http_read_exact(c, boot_out, uncomp_sz)) {
                 snprintf(err, err_cap, "failed reading stored ZIP entry %s", name);
                 break;
             }
@@ -281,7 +279,7 @@ static bool extract_from_zip(const char *zip_url, const char *want_boot, const c
             if (!comp || !decomp) {
                 free(comp);
                 free(decomp);
-                snprintf(err, err_cap, "out of memory for ZIP entry (%u B)", (unsigned)comp_sz);
+                snprintf(err, err_cap, "out of memory for ZIP boot entry (%u B)", (unsigned)comp_sz);
                 break;
             }
             bool ok = http_read_exact(c, comp, comp_sz);
@@ -289,8 +287,8 @@ static bool extract_from_zip(const char *zip_url, const char *want_boot, const c
             size_t in_sz = comp_sz, out_sz = uncomp_sz;
             if (ok) {
                 tinfl_init(decomp);
-                st =
-                    tinfl_decompress(decomp, comp, &in_sz, dst, dst, &out_sz, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+                st = tinfl_decompress(decomp, comp, &in_sz, boot_out, boot_out, &out_sz,
+                                      TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
             }
             free(decomp);
             free(comp);
@@ -303,25 +301,118 @@ static bool extract_from_zip(const char *zip_url, const char *want_boot, const c
             break;
         }
 
-        if (is_boot) {
-            *boot_len = uncomp_sz;
-            got_boot = true;
-            ESP_LOGI(TAG, "Extracted %s (%u B)", name, (unsigned)uncomp_sz);
-        } else {
-            *slot_len = uncomp_sz;
-            got_slot = true;
-            ESP_LOGI(TAG, "Extracted %s (%u B)", name, (unsigned)uncomp_sz);
-        }
+        *boot_len = uncomp_sz;
+        got_boot = true;
+        ESP_LOGI(TAG, "Extracted %s (%u B)", name, (unsigned)uncomp_sz);
     }
 
     https_close_stream(c, &rc);
-    if (!got_boot || !got_slot) {
+    if (!got_boot) {
         if (!err[0]) {
-            snprintf(err, err_cap, "missing %s in release ZIP", !got_boot ? want_boot : want_slot);
+            snprintf(err, err_cap, "missing %s in release ZIP", want_boot);
         }
         return false;
     }
     return true;
+}
+
+// Stream slot A directly from HTTPS into cjtag_task_stage_feed() in 4 KB chunks (zero 56 KB RAM buffer!),
+// verifying the OWSI header + running IEEE CRC-32 on the fly and padding to 56 KB + 4 KB blank Slot B page.
+static bool stream_slot_a_to_stage(const char *slot_url, char *err, size_t err_cap)
+{
+    redir_ctx_t rc;
+    esp_http_client_handle_t c = https_open_stream(slot_url, &rc, NULL, err, err_cap);
+    if (!c) {
+        return false;
+    }
+    uint8_t *buf = malloc(SBL_PAGE);
+    if (!buf) {
+        https_close_stream(c, &rc);
+        snprintf(err, err_cap, "out of memory for 4 KB stream buffer");
+        return false;
+    }
+
+    bool ok = true;
+    size_t total = 0;
+    uint32_t img_sz = 0, want_crc = 0, hdr_slot = 0;
+    uint32_t run_crc = 0xFFFFFFFFu;
+
+    while (total < MAX_SLOT_SIZE) {
+        size_t fill = 0;
+        bool eof = false;
+        while (fill < SBL_PAGE) {
+            int r = esp_http_client_read(c, (char *)buf + fill, (int)(SBL_PAGE - fill));
+            if (r < 0) {
+                snprintf(err, err_cap, "HTTPS read error at %u B", (unsigned)(total + fill));
+                ok = false;
+                break;
+            }
+            if (r == 0) {
+                eof = true;
+                break;
+            }
+            fill += (size_t)r;
+        }
+        if (!ok) {
+            break;
+        }
+        if (total == 0) {
+            if (fill < 0x108 || memcmp(buf, "OWSI", 4) != 0) {
+                snprintf(err, err_cap, "downloaded slot A invalid (missing OWSI header)");
+                ok = false;
+                break;
+            }
+            img_sz = le32(buf + 12);
+            want_crc = le32(buf + 16);
+            hdr_slot = le32(buf + 20);
+            if (hdr_slot != 0 && hdr_slot != 0xFFFFFFFFu) {
+                snprintf(err, err_cap, "slot A header stamped for wrong slot (%" PRIu32 ")", hdr_slot);
+                ok = false;
+                break;
+            }
+            run_crc = sbl_crc32_update(run_crc, buf + 0x100, fill - 0x100);
+        } else if (fill > 0) {
+            run_crc = sbl_crc32_update(run_crc, buf, fill);
+        }
+
+        if (fill > 0) {
+            if (fill < SBL_PAGE) {
+                memset(buf + fill, 0xFF, SBL_PAGE - fill);
+            }
+            if (!cjtag_task_stage_feed(buf, SBL_PAGE)) {
+                snprintf(err, err_cap, "flash stage write failed at page %u", (unsigned)(1 + total / SBL_PAGE));
+                ok = false;
+                break;
+            }
+            total += fill;
+        }
+        if (eof) {
+            break;
+        }
+    }
+    https_close_stream(c, &rc);
+
+    if (ok) {
+        uint32_t got_crc = ~run_crc;
+        if (total < 0x108 || img_sz != total - 0x100 || got_crc != want_crc) {
+            snprintf(err, err_cap, "slot A CRC32/size mismatch (got %08" PRIX32 ", want %08" PRIX32 ")", got_crc,
+                     want_crc);
+            ok = false;
+        }
+    }
+
+    // Pad remaining Slot A pages (up to 56 KB) + Page 15 (blank 0xFF Slot B header page)
+    if (ok) {
+        size_t pages_written = (total + SBL_PAGE - 1u) / SBL_PAGE;
+        size_t slot_pages = MAX_SLOT_SIZE / SBL_PAGE;  // 14 pages
+        memset(buf, 0xFF, SBL_PAGE);
+        for (size_t p = pages_written; ok && p <= slot_pages; p++) {  // <= includes Page 15 (Slot B header)
+            ok = cjtag_task_stage_feed(buf, SBL_PAGE);
+        }
+    }
+
+    free(buf);
+    return ok;
 }
 
 static bool valid_sensor_model(const char *s)
@@ -376,94 +467,68 @@ bool ows_fetch_stage_release(const char *sensor, const char *version, bool wipe_
     bool is_zip_release = (strstr(manifest, zip_name) != NULL);
     free(manifest);
 
-    // 2. Fetch boot selector + slot A image (supports both new ZIP bundle and legacy loose assets)
+    // 2. Fetch ONLY the tiny (~580 B) boot selector into a 4 KB buffer
     uint8_t *boot = malloc(MAX_BOOT_SIZE);
-    uint8_t *slot = malloc(MAX_SLOT_SIZE);
-    if (!boot || !slot) {
-        free(boot);
-        free(slot);
-        snprintf(msg, msg_cap, "out of memory allocating firmware buffers");
+    if (!boot) {
+        snprintf(msg, msg_cap, "out of memory allocating boot buffer");
         return false;
     }
-    size_t boot_len = 0, slot_len = 0;
+    memset(boot, 0xFF, MAX_BOOT_SIZE);
+    size_t boot_len = 0;
 
     if (is_zip_release) {
-        char zip_url[256], want_boot[96], want_slot[96];
+        char zip_url[256], want_boot[96];
         snprintf(zip_url, sizeof zip_url, "%s/download/%s/%s", OWS_REPO_URL, ver, zip_name);
         snprintf(want_boot, sizeof want_boot, "firmware/ows-flash-sensor-%s-boot-%s.bin", sensor, ver);
-        snprintf(want_slot, sizeof want_slot, "firmware/ows-flash-sensor-%s-slot-a-%s.img", sensor, ver);
-        ESP_LOGI(TAG, "Fetching %s (%s) from ZIP bundle %s", sensor, ver, zip_name);
-        ok = extract_from_zip(zip_url, want_boot, want_slot, boot, &boot_len, slot, &slot_len, msg, msg_cap);
+        ESP_LOGI(TAG, "Fetching %s (%s) boot from ZIP bundle %s", sensor, ver, zip_name);
+        ok = extract_boot_from_zip(zip_url, want_boot, boot, &boot_len, msg, msg_cap);
     } else {
-        char boot_url[256], slot_url[256];
+        char boot_url[256];
         snprintf(boot_url, sizeof boot_url, "%s/download/%s/ows-sensor-%s-boot-%s.bin", OWS_REPO_URL, ver, sensor, ver);
-        snprintf(slot_url, sizeof slot_url, "%s/download/%s/ows-sensor-%s-slot-a-%s.img", OWS_REPO_URL, ver, sensor,
-                 ver);
-        ESP_LOGI(TAG, "Fetching %s (%s) loose assets", sensor, ver);
-        ok = https_download_buf(boot_url, boot, MAX_BOOT_SIZE, &boot_len, msg, msg_cap) &&
-             https_download_buf(slot_url, slot, MAX_SLOT_SIZE, &slot_len, msg, msg_cap);
+        ESP_LOGI(TAG, "Fetching %s (%s) loose boot asset", sensor, ver);
+        ok = https_download_buf(boot_url, boot, MAX_BOOT_SIZE, &boot_len, msg, msg_cap);
+    }
+    if (ok && boot_len < 8) {
+        snprintf(msg, msg_cap, "downloaded boot selector too short (%u B)", (unsigned)boot_len);
+        ok = false;
+    }
+    if (!ok) {
+        free(boot);
+        return false;
     }
 
-    // 3. Verify OWSI header + CRC32 of slot A
-    if (ok) {
-        if (boot_len < 8 || slot_len < 0x108 || memcmp(slot, "OWSI", 4) != 0) {
-            snprintf(msg, msg_cap, "downloaded image invalid (missing OWSI header)");
-            ok = false;
-        } else {
-            uint32_t img_sz = le32(slot + 12);
-            uint32_t want_crc = le32(slot + 16);
-            uint32_t hdr_slot = le32(slot + 20);
-            uint32_t got_crc = ~sbl_crc32_update(0xFFFFFFFFu, slot + 0x100, img_sz);
-            if (img_sz != slot_len - 0x100 || (hdr_slot != 0 && hdr_slot != 0xFFFFFFFFu) || got_crc != want_crc) {
-                snprintf(msg, msg_cap, "slot A CRC32/header mismatch (got %08" PRIX32 ", want %08" PRIX32 ")", got_crc,
-                         want_crc);
-                ok = false;
-            }
-        }
+    // 3. Erase STAGE_OFF, write Page 0 (boot selector), and free boot buffer BEFORE opening Slot A HTTPS stream
+    ok = cjtag_task_stage_begin(wipe_nv, false, false, msg, msg_cap);
+    if (!ok) {
+        free(boot);
+        return false;
     }
+    char label[64];
+    snprintf(label, sizeof label, "%s %s", sensor, ver);
+    cjtag_task_stage_set_name(label);
 
-    // 4. Assemble sbl_slots_image (0x10000 B = 16 pages: boot@0x0000, slotA@0x1000, blank slotB@0xF000) into STAGE_OFF
-    if (ok) {
-        ok = cjtag_task_stage_begin(wipe_nv, false, false, msg, msg_cap);
-        if (ok) {
-            char label[64];
-            snprintf(label, sizeof label, "%s %s", sensor, ver);
-            cjtag_task_stage_set_name(label);
-
-            uint8_t *pad = malloc(SBL_PAGE);
-            if (!pad) {
-                snprintf(msg, msg_cap, "out of memory");
-                ok = false;
-            } else {
-                // Page 0: boot selector + 0xFF padding
-                memset(pad, 0xFF, SBL_PAGE);
-                memcpy(pad, boot, boot_len);
-                ok = cjtag_task_stage_feed(pad, SBL_PAGE);
-
-                // Pages 1..14 (56 KB): slot A + 0xFF padding
-                for (size_t off = 0; ok && off < MAX_SLOT_SIZE; off += SBL_PAGE) {
-                    memset(pad, 0xFF, SBL_PAGE);
-                    if (off < slot_len) {
-                        size_t n = slot_len - off < SBL_PAGE ? slot_len - off : SBL_PAGE;
-                        memcpy(pad, slot + off, n);
-                    }
-                    ok = cjtag_task_stage_feed(pad, SBL_PAGE);
-                }
-
-                // Page 15 (0x0F000): blank 0xFF Slot B header page
-                if (ok) {
-                    memset(pad, 0xFF, SBL_PAGE);
-                    ok = cjtag_task_stage_feed(pad, SBL_PAGE);
-                }
-                free(pad);
-            }
-            ok = cjtag_task_stage_end(ok, CJTAG_TRANSPORT_CJTAG, false, msg, msg_cap);
-        }
-    }
-
+    ok = cjtag_task_stage_feed(boot, SBL_PAGE);
     free(boot);
-    free(slot);
-    return ok;
+
+    // 4. Stream standalone Slot A directly into flash (pages 1..14 + blank Page 15) — zero 56 KB RAM buffer!
+    if (ok) {
+        char slot_url[256];
+        if (is_zip_release) {
+            snprintf(slot_url, sizeof slot_url, "%s/download/%s/ows-ota-sensor-%s-slot-a-%s.img", OWS_REPO_URL, ver,
+                     sensor, ver);
+        } else {
+            snprintf(slot_url, sizeof slot_url, "%s/download/%s/ows-sensor-%s-slot-a-%s.img", OWS_REPO_URL, ver, sensor,
+                     ver);
+        }
+        ESP_LOGI(TAG, "Streaming %s (%s) slot A directly to flash", sensor, ver);
+        ok = stream_slot_a_to_stage(slot_url, msg, msg_cap);
+    }
+    if (!ok) {
+        char dummy[128];
+        (void)cjtag_task_stage_end(false, CJTAG_TRANSPORT_CJTAG, false, dummy, sizeof dummy);
+        return false;
+    }
+    return cjtag_task_stage_end(true, CJTAG_TRANSPORT_CJTAG, false, msg, msg_cap);
 }
 
 // --- Self-OTA from HclX/wyzesenserelay GitHub Releases ---
