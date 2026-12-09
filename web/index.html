@@ -201,6 +201,7 @@ tr:last-child td{border-bottom:0}
 <button class="btn ghost" id=cjstagebtn style="margin:0;padding:7px 12px">Stage</button>
 <button class="btn ghost" id=cjstageclr style="margin:0;padding:7px 12px" hidden>Clear</button>
 </div>
+<div class=msg id=cjrelmsg></div>
 <label class=check><input type=checkbox id=cjautofix checked>Auto-fix safe CCFG issues (no page erase)</label>
 <label class=check><input type=checkbox id=cjwipe>Wipe NV page 30 (0x1E000) when flashing</label>
 <label class=check><input type=checkbox id=cjforcedump>Force fresh dump even if sensor is in NVS history</label>
@@ -624,17 +625,17 @@ const r=await fetch('/cjtag/power?on='+want,{method:'POST'});const t=(await r.te
 showMsg($('cjmsg'),r.ok,withWire(t));pollCjtag()};
 $('cjrelbtn').onclick=async()=>{
 const s=$('cjrelsensor').value,v=$('cjrelver').value.trim();
-const b=$('cjrelbtn');b.disabled=true;showMsg($('cjmsg'),true,'Fetching '+s+' ('+(v||'latest')+') from GitHub Release…');
+const b=$('cjrelbtn');b.disabled=true;showMsg($('cjrelmsg'),true,'Fetching '+s+' ('+(v||'latest')+') from GitHub Release…');
 try{const q='sensor='+encodeURIComponent(s)+(v?'&version='+encodeURIComponent(v):'')+($('cjwipe').checked?'&nv=wipe':'');
 const r=await fetch('/cjtag/stage_release?'+q,{method:'POST'});
-showMsg($('cjmsg'),r.ok,(await r.text()).trim()||('HTTP '+r.status));pollCjtag()}
-catch(e){showMsg($('cjmsg'),false,'Release fetch failed: '+e.message)}finally{b.disabled=false}};
+showMsg($('cjrelmsg'),r.ok,(await r.text()).trim()||('HTTP '+r.status));pollCjtag()}
+catch(e){showMsg($('cjrelmsg'),false,'Release fetch failed: '+e.message)}finally{b.disabled=false}};
 $('cjstagebtn').onclick=()=>{const f=$('cjfile').files[0];
-if(!f){showMsg($('cjmsg'),false,'Pick a CC1310 .bin file first.');return}
+if(!f){showMsg($('cjrelmsg'),false,'Pick a CC1310 .bin file first.');return}
 const q='arm=0&name='+encodeURIComponent(f.name.slice(0,60))+($('cjwipe').checked?'&nv=wipe':'');
-upload('/cjtag/stage?'+q,'image',f,$('cjprog'),$('cjmsg'),$('cjstagebtn'),()=>pollCjtag())};
+upload('/cjtag/stage?'+q,'image',f,$('cjprog'),$('cjrelmsg'),$('cjstagebtn'),()=>pollCjtag())};
 $('cjstageclr').onclick=async()=>{const r=await fetch('/cjtag/stage?clear=1',{method:'POST'});
-showMsg($('cjmsg'),r.ok,(await r.text()).trim());pollCjtag()};
+showMsg($('cjrelmsg'),r.ok,(await r.text()).trim());pollCjtag()};
 $('cjarmprov').onclick=async()=>{tone(520,60,0,'sine');
 const q=cjQuery()+'&auto_fix='+($('cjautofix').checked?1:0)+'&force_dump='+($('cjforcedump').checked?1:0)+
 '&flash=1'+($('cjwipe').checked?'&nv=wipe':'')+($('cjforceboard').checked?'&force_board=1':'');
