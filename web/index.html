@@ -566,7 +566,7 @@ c.mode=='dump'?'Dumping…':c.mode=='enable_sbl'?'Enabling SBL…':'Running…';
 const labels={idle:'Ready',armed:c.mode=='provision'?'Armed (One-Shot) — touch probes':c.mode=='repair'?'Armed (Repair) — hold M/C probes':
 c.mode=='identify'?'Identifying — connect sensor':'Armed ('+c.mode+') — connect sensor',
 running:runLbl,slipped:'Paused (probe slip) — reconnect sensor',
-done:c.mode=='identify'?'Identified':'Complete!',error:'Error'};
+done:c.mode=='identify'?'Identified':c.awaiting_detach?'Complete! — remove sensor for next':'Complete!',error:'Error'};
 setText($('cjident'),!c.identified?'–':withWire(c.id_transport=='cjtag'?
 ('cJTAG: TCKC (C) = GPIO'+c.id_tck+' · TMSC (M) = GPIO'+c.id_tms):
 ('SBL: RX = GPIO'+c.sbl_map.r_gpio+' · TX = GPIO'+c.sbl_map.t_gpio+' · BD = GPIO'+c.sbl_map.backdoor_gpio)));
@@ -615,7 +615,7 @@ renderDumps(c.dumps||[]);
 if(c.state=='running'&&cjLastState!='running'){tone(660,90,0,'triangle');tone(880,120,100,'triangle')}
 if(c.state=='running'&&c.pages_done>cjLastPage){tone(900+c.pages_done*22,30,0,'sine')}
 if(c.state=='slipped'&&cjLastState!='slipped'){tone(330,140,0,'sawtooth');tone(260,180,160,'sawtooth')}
-if(c.state=='done'&&c.done_seq!=cjLastDoneSeq){
+if(c.done_seq!=cjLastDoneSeq&&(c.state=='done'||cjLastState=='running')){
 cjLastDoneSeq=c.done_seq;tone(523,110,0,'triangle');tone(659,110,120,'triangle');tone(1046,260,240,'triangle')}
 cjLastState=c.state;cjLastPage=c.pages_done}catch(_){}}
 setInterval(pollCjtag,350);

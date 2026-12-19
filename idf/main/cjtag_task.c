@@ -174,6 +174,14 @@ static sblprobe_result_t saved_sbl_map;
 static int touch_streak;
 static bool need_lift;
 
+// Continuous One-Shot Provision detach guard (wait for previous sensor removal before re-arming)
+#define DETACH_TOUCH_STEADY 12  // SBL2 polls (50 ms each): 600 ms untouched
+#define CJTAG_DETACH_STEADY 3   // cJTAG polls: 3 consecutive misses (~900 ms+)
+static bool awaiting_detach;
+static int detach_streak;
+static uint64_t last_done_ieee_mac;
+static char last_done_mac[9];
+
 // Staged firmware image (lives in STAGE_OFF..STAGE_OFF+STAGE_SIZE, persisted via STAGE_HDR_OFF)
 static size_t staged_bytes;
 static uint32_t staged_pages;
@@ -1394,6 +1402,78 @@ static bool cjtag_do_flash(cjtag_t *cj, uint32_t target_pages)
     return true;
 }
 
+static void clear_await_detach_locked(void)
+{
+    awaiting_detach = false;
+    detach_streak = 0;
+    last_done_ieee_mac = 0;
+    last_done_mac[0] = '\0';
+}
+
+static void begin_await_detach_locked(void)
+{
+    awaiting_detach = true;
+    detach_streak = 0;
+    last_done_ieee_mac = active_ieee_mac;
+    memcpy(last_done_mac, active_mac, sizeof last_done_mac);
+    need_lift = true;
+    touch_streak = 0;
+}
+
+static bool same_sensor_as_last_done(uint64_t ieee_mac, const char *mac)
+{
+    if (last_done_ieee_mac != 0) {
+        return ieee_mac == last_done_ieee_mac;
+    }
+    return last_done_mac[0] != '\0' && strcmp(mac, last_done_mac) == 0;
+}
+
+static void reset_session_for_next_locked(void)
+{
+    touch_streak = 0;
+    need_lift = false;
+    pages_done_mask = 0;
+    pages_done_count = 0;
+    total_pages_target = CJTAG_TOTAL_PAGES;
+    current_page = 0;
+    slip_count = 0;
+    active_dump_slot = -1;
+    active_dump_erased = false;
+    run_phase = PHASE_NONE;
+    active_mac[0] = '\0';
+    active_ieee_mac = 0;
+    active_user_id = 0;
+    active_bl_config = 0;
+    active_transport = 0;
+    active_tck = -1;
+    active_tms = -1;
+    memset(&active_health, 0, sizeof active_health);
+    identified = false;
+    id_transport = 0;
+    id_tck = -1;
+    id_tms = -1;
+    id_mac[0] = '\0';
+    have_sbl_map = false;
+}
+
+static void rearm_next_provision_locked(void)
+{
+    char prev_mac[9];
+    memcpy(prev_mac, last_done_mac, sizeof prev_mac);
+    reset_session_for_next_locked();
+    clear_await_detach_locked();
+    state = STATE_ARMED;
+    if (prev_mac[0] != '\0') {
+        snprintf(status_msg, sizeof status_msg, "Ready for next sensor [%s]%s — touch probes! (last: %s)",
+                 cfg_transport == CJTAG_TRANSPORT_SBL2 ? "SBL T/R" : "cJTAG M/C",
+                 prov_flash_staged ? " (dump if new + fix + flash)" : " (identify + dump if new + fix)", prev_mac);
+    } else {
+        snprintf(status_msg, sizeof status_msg, "One-Shot Provision armed [%s]%s — touch probes to sensor!",
+                 cfg_transport == CJTAG_TRANSPORT_SBL2 ? "SBL T/R" : "cJTAG M/C",
+                 prov_flash_staged ? " (dump if new + fix + flash)" : " (identify + dump if new + fix)");
+    }
+}
+
 static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a, int pin_b)
 {
     xSemaphoreTake(lock, portMAX_DELAY);
@@ -1688,8 +1768,15 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
     run_phase = PHASE_NONE;
     done_seq++;
     state = board_mismatch ? STATE_ERROR : STATE_DONE;
-    snprintf(status_msg, sizeof status_msg, "%s: %s. Lift probes!%s", active_mac, summary[0] ? summary : "done",
-             blocked_for_repair ? " (Repair needed)" : "");
+    if (cur_mode == CJTAG_MODE_PROVISION && !board_mismatch) {
+        begin_await_detach_locked();
+        snprintf(status_msg, sizeof status_msg, "%s: %.190s. Remove sensor for next!%s", active_mac,
+                 summary[0] ? summary : "done", blocked_for_repair ? " (Repair needed)" : "");
+    } else {
+        clear_await_detach_locked();
+        snprintf(status_msg, sizeof status_msg, "%s: %s. Lift probes!%s", active_mac, summary[0] ? summary : "done",
+                 blocked_for_repair ? " (Repair needed)" : "");
+    }
     xSemaphoreGive(lock);
     restore_idle_power();
     ESP_LOGI(TAG, "%s", status_msg);
@@ -2065,8 +2152,15 @@ static void run_sbl_session(const sblprobe_result_t *map)
     run_phase = PHASE_NONE;
     done_seq++;
     state = board_mismatch ? STATE_ERROR : STATE_DONE;
-    snprintf(status_msg, sizeof status_msg, "%s (SBL): %s. Lift probes!%s", active_mac, summary[0] ? summary : "done",
-             blocked_for_repair ? " (Repair needed)" : "");
+    if (cur_mode == CJTAG_MODE_PROVISION && !board_mismatch) {
+        begin_await_detach_locked();
+        snprintf(status_msg, sizeof status_msg, "%s (SBL): %.190s. Remove sensor for next!%s", active_mac,
+                 summary[0] ? summary : "done", blocked_for_repair ? " (Repair needed)" : "");
+    } else {
+        clear_await_detach_locked();
+        snprintf(status_msg, sizeof status_msg, "%s (SBL): %s. Lift probes!%s", active_mac,
+                 summary[0] ? summary : "done", blocked_for_repair ? " (Repair needed)" : "");
+    }
     xSemaphoreGive(lock);
     ESP_LOGI(TAG, "%s", status_msg);
 }
@@ -2258,6 +2352,94 @@ static void identify(cjtag_t *cj, esp_pin_ctx_t *pctx, const sblprobe_io_t *sbl_
     vTaskDelay(pdMS_TO_TICKS(150));
 }
 
+static void wait_for_detach(cjtag_t *cj, esp_pin_ctx_t *pctx, const sblprobe_io_t *sbl_io)
+{
+    cjtag_transport_t tr = cfg_transport;
+    if (tr == CJTAG_TRANSPORT_SBL2) {
+        if (sbl_powered || sbl_uart_is_open) {
+            release_sbl_pins(true);
+        } else {
+            sbl_power(NULL, false);
+        }
+        power_detected = probe_power_pin();
+        bool on = sblprobe_touched(sbl_io, 2);
+        if (on) {
+            detach_streak = 0;
+        } else {
+            detach_streak++;
+            if (detach_streak >= DETACH_TOUCH_STEADY) {
+                xSemaphoreTake(lock, portMAX_DELAY);
+                bool rearmed = (state == STATE_DONE && mode == CJTAG_MODE_PROVISION && awaiting_detach);
+                if (rearmed) {
+                    rearm_next_provision_locked();
+                }
+                xSemaphoreGive(lock);
+                if (rearmed) {
+                    ESP_LOGI(TAG, "%s", status_msg);
+                }
+                return;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(TOUCH_POLL_MS));
+        return;
+    }
+
+    if (tr == CJTAG_TRANSPORT_CJTAG) {
+        vTaskDelay(pdMS_TO_TICKS(250));
+        if (state != STATE_DONE || mode != CJTAG_MODE_PROVISION || !awaiting_detach) {
+            return;
+        }
+        if (!sbl_powered) {
+            sbl_power(NULL, true);
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        if (probe_with_polarity(cj, pctx, cfg_pin_a, cfg_pin_b, true)) {
+            xSemaphoreTake(lock, portMAX_DELAY);
+            if (state != STATE_DONE || mode != CJTAG_MODE_PROVISION || !awaiting_detach) {
+                xSemaphoreGive(lock);
+                cjtag_release_and_reset(cj);
+                release_cjtag_pins(cfg_pin_a, cfg_pin_b);
+                restore_idle_power();
+                return;
+            }
+            if (same_sensor_as_last_done(cj->ieee_mac, cj->mac)) {
+                xSemaphoreGive(lock);
+                cjtag_release_and_reset(cj);
+                release_cjtag_pins(cfg_pin_a, cfg_pin_b);
+                restore_idle_power();
+                detach_streak = 0;
+                vTaskDelay(pdMS_TO_TICKS(350));
+                return;
+            }
+            // Different sensor detected directly (fast swap): reset per-session state and start provisioning it!
+            reset_session_for_next_locked();
+            clear_await_detach_locked();
+            state = STATE_ARMED;
+            xSemaphoreGive(lock);
+            ESP_LOGI(TAG, "New sensor %s detected — starting next One-Shot Provision", cj->mac);
+            run_cjtag_session(cj, pctx, cfg_pin_a, cfg_pin_b);
+            return;
+        }
+        release_cjtag_pins(cfg_pin_a, cfg_pin_b);
+        restore_idle_power();
+        detach_streak++;
+        if (detach_streak >= CJTAG_DETACH_STEADY) {
+            xSemaphoreTake(lock, portMAX_DELAY);
+            bool rearmed = (state == STATE_DONE && mode == CJTAG_MODE_PROVISION && awaiting_detach);
+            if (rearmed) {
+                rearm_next_provision_locked();
+            }
+            xSemaphoreGive(lock);
+            if (rearmed) {
+                ESP_LOGI(TAG, "%s", status_msg);
+            }
+        }
+        return;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(150));
+}
+
 static void task(void *arg)
 {
     (void)arg;
@@ -2280,6 +2462,10 @@ static void task(void *arg)
 
     sbl_power(NULL, false);
     for (;;) {
+        if (state == STATE_DONE && mode == CJTAG_MODE_PROVISION && awaiting_detach) {
+            wait_for_detach(&cj, &pctx, &sbl_io);
+            continue;
+        }
         if (state != STATE_ARMED && state != STATE_SLIPPED) {
             if (bench_power) {
                 if (!sbl_powered) {
@@ -2596,6 +2782,7 @@ bool cjtag_task_arm_provision(cjtag_transport_t transport, bool auto_fix, bool f
     active_mac[0] = '\0';
     active_ieee_mac = 0;
     active_transport = 0;
+    clear_await_detach_locked();
     mode = CJTAG_MODE_PROVISION;
     state = STATE_ARMED;
     snprintf(status_msg, sizeof status_msg, "One-Shot Provision armed [%s]%s — touch probes to sensor!",
@@ -2653,6 +2840,7 @@ bool cjtag_task_arm_repair(const char *target_mac, bool enable_sbl, bool flash_a
     active_mac[0] = '\0';
     active_ieee_mac = 0;
     active_transport = 0;
+    clear_await_detach_locked();
     mode = CJTAG_MODE_REPAIR;
     state = STATE_ARMED;
     snprintf(status_msg, sizeof status_msg, "One-Click Repair armed [cJTAG M/C]%s%s — hold probes steadily!",
@@ -2674,6 +2862,7 @@ bool cjtag_task_arm(cjtag_mode_t new_mode, cjtag_transport_t transport, char *ms
         mode = CJTAG_MODE_NONE;
         run_phase = PHASE_NONE;
         active_transport = 0;
+        clear_await_detach_locked();
         xSemaphoreGive(lock);
         while (task_busy) {
             vTaskDelay(pdMS_TO_TICKS(10));
@@ -2702,6 +2891,7 @@ bool cjtag_task_arm(cjtag_mode_t new_mode, cjtag_transport_t transport, char *ms
 
     touch_streak = 0;
     need_lift = false;
+    clear_await_detach_locked();
     active_dump_slot = -1;
     active_dump_erased = false;
     run_phase = PHASE_NONE;
@@ -3111,7 +3301,7 @@ size_t cjtag_task_json(char *out, size_t cap)
         "\"r_gpio\":%d,\"t_gpio\":%d,\"backdoor_gpio\":%d,\"chip_id\":\"0x%08" PRIX32 "\"},"
         "\"mac\":%s,\"user_id\":\"0x%08" PRIX32 "\",\"bl_config\":\"0x%08" PRIX32 "\","
         "\"ieee_mac\":\"%016" PRIX64 "\",\"pages_done\":%" PRIu32 ",\"total_pages\":%" PRIu32 ","
-        "\"current_page\":%" PRIu32 ",\"slips\":%" PRIu32 ",\"done_seq\":%" PRIu32 ","
+        "\"current_page\":%" PRIu32 ",\"slips\":%" PRIu32 ",\"done_seq\":%" PRIu32 ",\"awaiting_detach\":%s,"
         "\"dump_ready\":%s,\"fcfg1_ready\":%s,\"latest_slot\":%d,"
         "\"staged_bytes\":%u,\"staged_pages\":%" PRIu32 ",\"staged_wipe_nv\":%s,\"staged_name\":%s,\"staged_model\":%s,"
         "\"identified\":%s,\"id_transport\":\"%s\",\"id_tck\":%d,\"id_tms\":%d,"
@@ -3127,7 +3317,8 @@ size_t cjtag_task_json(char *out, size_t cap)
         have_sbl_map ? saved_sbl_map.r_pad : -1, have_sbl_map ? saved_sbl_map.t_pad : -1,
         have_sbl_map ? saved_sbl_map.backdoor_pad : -1, r_gpio, t_gpio, bd_gpio,
         have_sbl_map ? saved_sbl_map.chip_id : 0u, mac_js, active_user_id, active_bl_config, active_ieee_mac,
-        pages_done_count, total_pages_target, current_page, slip_count, done_seq, latest >= 0 ? "true" : "false",
+        pages_done_count, total_pages_target, current_page, slip_count, done_seq,
+        awaiting_detach ? "true" : "false", latest >= 0 ? "true" : "false",
         latest >= 0 ? "true" : "false", latest, (unsigned)staged_bytes, staged_pages, staged_wipe_nv ? "true" : "false",
         sname_js, smodel_js, identified ? "true" : "false", act_tr_names[id_transport], id_tck, id_tms,
         (unsigned)history_count, (unsigned)STATION_DUMP_SLOTS, pool_used_count_locked(), (unsigned)STATION_POOL_SLOTS,
