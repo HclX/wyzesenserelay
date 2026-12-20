@@ -1234,11 +1234,11 @@ static esp_err_t cjtag_history_get(httpd_req_t *req)
     if (refused_station_disabled(req)) {
         return ESP_OK;
     }
-    char *out = malloc(6144);
+    char *out = malloc(8192);
     if (!out) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
     }
-    size_t n = cjtag_task_history_json(out, 6144);
+    size_t n = cjtag_task_history_json(out, 8192);
     httpd_resp_set_type(req, "application/json");
     esp_err_t err = httpd_resp_send(req, out, (ssize_t)n);
     free(out);
@@ -1258,8 +1258,8 @@ static esp_err_t cjtag_history_post(httpd_req_t *req)
         }
         return httpd_resp_sendstr(req, msg);
     }
-    if (req->content_len <= 0 || req->content_len > 4096) {
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "expected MAC / IEEE MAC list (up to 4096 bytes)");
+    if (req->content_len <= 0 || req->content_len > 16384) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "expected MAC / IEEE MAC list or JSON (up to 16384 bytes)");
     }
     char *body = malloc((size_t)req->content_len + 1);
     if (!body) {

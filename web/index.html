@@ -245,11 +245,15 @@ tr:last-child td{border-bottom:0}
 <tbody id=cjdmptbl></tbody></table>
 </div>
 <p class=hint id=cjdmpempty>No dumps cached in ESP32 flash.</p>
-<details style="margin-top:12px"><summary>Manage NVS backup history (import / clear)</summary>
-<p class=hint>Paste previously backed-up sensor MACs (8 hex) or IEEE MACs (16 hex), one per line, so the station skips re-dumping them:</p>
-<textarea id=cjhistin rows=3 style="width:100%;margin-top:6px;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);font:13px monospace" placeholder="77A1B2C3&#10;00124B0018ED1234"></textarea>
+<details style="margin-top:12px"><summary>Manage NVS backup history (import / export / clear)</summary>
+<p class=hint>Paste or upload previously backed-up sensor MACs (8 hex), IEEE MACs (16 hex), <code>IEEE:MAC</code> lines, or exported JSON so the station skips re-dumping them:</p>
+<textarea id=cjhistin rows=4 style="width:100%;margin-top:6px;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);font:13px monospace" placeholder="00124B0018ED1234:77A1B2C3&#10;77A1B2C3"></textarea>
+<input type=file id=cjhistfile accept=".txt,.json,.csv" hidden>
 <div class=btns>
 <button class="btn ghost" id=cjhistimp>Import to NVS</button>
+<button class="btn ghost" id=cjhistimpf>Import file…</button>
+<button class="btn ghost" id=cjhistexpt>Export (.txt)</button>
+<button class="btn ghost" id=cjhistexpj>Export (.json)</button>
 <button class="btn ghost" id=cjhistclr>Clear NVS History</button>
 </div>
 <div class=msg id=cjhistmsg></div>
@@ -657,10 +661,33 @@ const r=await fetch('/cjtag/dumps/clear?all=1',{method:'POST'});
 showMsg($('cjmsg'),r.ok,(await r.text()).trim());pollCjtag()};
 document.addEventListener('click',e=>{const b=e.target.closest('.cjdlone');if(b){
 dlUrl('/cjtag/dump.tar?slot='+b.dataset.slot,'sensor_'+b.dataset.mac+'_dump.tar')}});
+async function dlBlob(text,mime,name){const a=document.createElement('a');
+a.href=URL.createObjectURL(new Blob([text],{type:mime}));a.download=name;
+document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),1e4)}
 $('cjhistimp').onclick=async()=>{const txt=$('cjhistin').value.trim();
-if(!txt){showMsg($('cjhistmsg'),false,'Paste MACs or IEEE MACs first.');return}
+if(!txt){showMsg($('cjhistmsg'),false,'Paste MACs, IEEE:MAC lines, or JSON first.');return}
 const r=await fetch('/cjtag/history',{method:'POST',body:txt});
 showMsg($('cjhistmsg'),r.ok,(await r.text()).trim());if(r.ok){$('cjhistin').value='';pollCjtag()}};
+$('cjhistimpf').onclick=()=>{$('cjhistfile').value='';$('cjhistfile').click()};
+$('cjhistfile').onchange=async e=>{const f=e.target.files&&e.target.files[0];if(!f)return;
+const txt=(await f.text()).trim();if(!txt){showMsg($('cjhistmsg'),false,'File is empty.');return}
+$('cjhistin').value=txt;
+const r=await fetch('/cjtag/history',{method:'POST',body:txt});
+showMsg($('cjhistmsg'),r.ok,(await r.text()).trim());if(r.ok){pollCjtag()}};
+$('cjhistexpt').onclick=async()=>{const r=await fetch('/cjtag/history');
+if(!r.ok){showMsg($('cjhistmsg'),false,'Failed to fetch history.');return}
+const j=await r.json();const lines=(j.entries||[]).map(e=>{
+const ie=e.ieee_mac&&!/^0+$/.test(e.ieee_mac)?e.ieee_mac:'';const m=e.mac||'';
+return ie&&m?ie+':'+m:ie||m}).filter(Boolean).join('\n');
+$('cjhistin').value=lines;
+if(!lines){showMsg($('cjhistmsg'),false,'No history entries to export.');return}
+dlBlob(lines+'\n','text/plain','ows_station_history.txt');
+showMsg($('cjhistmsg'),true,'Exported '+(j.entries||[]).length+' entry(ies) to ows_station_history.txt.')};
+$('cjhistexpj').onclick=async()=>{const r=await fetch('/cjtag/history');
+if(!r.ok){showMsg($('cjhistmsg'),false,'Failed to fetch history.');return}
+const raw=await r.text();const j=JSON.parse(raw);
+dlBlob(JSON.stringify(j,null,2)+'\n','application/json','ows_station_history.json');
+showMsg($('cjhistmsg'),true,'Exported '+(j.entries||[]).length+' entry(ies) to ows_station_history.json.')};
 $('cjhistclr').onclick=async()=>{if(!confirm('Clear all NVS backup history?'))return;
 const r=await fetch('/cjtag/history?clear=1',{method:'POST'});
 showMsg($('cjhistmsg'),r.ok,(await r.text()).trim());pollCjtag()};
