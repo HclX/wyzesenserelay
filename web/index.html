@@ -392,7 +392,7 @@ const g=n=>n>=0?'GPIO'+n:'–',st=role==2;
 const rows=e8?[['+','3V3','supply','power'],['−','G','ground','minus'],['R','D4','input (DIO1)','r'],
 ['T','D7','output (DIO0)','t'],['M','D5','TMSC','m'],['C','D6','TCKC','c'],['S','D2','RESET_N','s']]:
 st?[['+',g(p.power),'supply (clip)','power'],['−','GND','ground (clip)','minus'],
-['1',g(p.r),'probe 1','r'],['2',g(p.t),'probe 2','t']]:
+['R',g(p.r),'probe (DIO1)','r'],['T',g(p.t),'probe (DIO0)','t']]:
 [['+',g(p.power),'supply','power'],['−','GND','ground','minus'],['R',g(p.r),'input (DIO1)','r'],
 ['T',g(p.t),'output (DIO0)','t'],['M',g(p.m),'TMSC','m'],['C',g(p.c),'TCKC','c'],['S',g(p.s),'RESET_N','s']];
 let v=rows.map(r=>{const col=w[r[3]]||'';
@@ -529,7 +529,7 @@ running:runLbl,slipped:'Paused (probe slip) — reconnect sensor',
 done:c.mode=='identify'?'Identified':'Complete!',error:'Error'};
 setText($('cjident'),!c.identified?'–':withWire(c.id_transport=='cjtag'?
 ('cJTAG: TCKC (C) = GPIO'+c.id_tck+' · TMSC (M) = GPIO'+c.id_tms):
-('SBL: RX = GPIO'+c.sbl_map.r_gpio+' · TX = GPIO'+c.sbl_map.t_gpio+' · BD = GPIO'+c.sbl_map.backdoor_gpio)));
+('SBL: R = GPIO'+c.sbl_map.r_gpio+' · T = GPIO'+c.sbl_map.t_gpio+' · BD = GPIO'+c.sbl_map.backdoor_gpio)));
 if(typeof c.power_detected=='boolean'){powerDetected=c.power_detected;updatePwrWarn()}
 const pwrOk=!needsSwitchedPwr()||powerDetected||cjBenchOn;
 $('cjarmprov').disabled=$('cjtrans').value=='ws'||!pwrOk;
@@ -555,7 +555,9 @@ $('cjrepdiag').hidden=!needRep;
 if(needRep){$('cjrepdiag').className='warnbox';
 $('cjrepdiag').innerHTML='<b>Attention needed for '+esc(c.mac)+':</b> '+esc(parts.slice(0,2).join(' · '))+'. Use <b>Arm One-Click Repair</b> below.'}}
 else{setText($('cjhealth'),'–');$('cjrepdiag').hidden=true}
-setText($('cjpins'),withWire(c.tck_pin>=0?'cJTAG: TCKC = GPIO'+c.tck_pin+' · TMSC = GPIO'+c.tms_pin:
+const sm=c.sbl_map;
+setText($('cjpins'),withWire(c.tck_pin>=0?'cJTAG: TCKC (C) = GPIO'+c.tck_pin+' · TMSC (M) = GPIO'+c.tms_pin:
+(tr=='sbl2'||tr=='sbl')&&sm&&sm.found&&sm.r_gpio>=0&&sm.t_gpio>=0?'SBL: R = GPIO'+sm.r_gpio+' · T = GPIO'+sm.t_gpio:
 tr=='sbl2'||tr=='sbl'?'SBL: GPIO'+c.pin_a+' / GPIO'+c.pin_b+' (T/R auto)':
 tr=='ws'?'W/S: GPIO'+c.pin_a+' / GPIO'+c.pin_b:'cJTAG: GPIO'+c.pin_a+' / GPIO'+c.pin_b+' (auto-polarity)'));
 const m=c.sbl_map;
