@@ -609,10 +609,11 @@ $('cjrepdiag').hidden=!needRep;
 if(needRep){$('cjrepdiag').className='warnbox';
 $('cjrepdiag').innerHTML='<b>Attention needed for '+esc(c.mac)+':</b> '+esc(parts.join(' · '))+'. Use <b>Arm One-Click Repair</b> below.'}}
 else{setText($('cjhealth'),'–');$('cjrepdiag').hidden=true}
+const m=c.sbl_map;
 setText($('cjpins'),withWire(c.tck_pin>=0?'cJTAG: TCKC = GPIO'+c.tck_pin+' · TMSC = GPIO'+c.tms_pin:
+(tr=='sbl2'||tr=='sbl')&&m&&m.found&&m.t_gpio>=0&&m.r_gpio>=0?'SBL: T = GPIO'+m.t_gpio+' · R = GPIO'+m.r_gpio:
 tr=='sbl2'||tr=='sbl'?'SBL: GPIO'+c.pin_a+' / GPIO'+c.pin_b+' (T/R auto)':
 tr=='ws'?'W/S: GPIO'+c.pin_a+' / GPIO'+c.pin_b:'cJTAG: GPIO'+c.pin_a+' / GPIO'+c.pin_b+' (auto-polarity)'));
-const m=c.sbl_map;
 setText($('cjsblmap'),m&&m.found?withWire(('R=pad '+m.r_pad+' (GPIO'+m.r_gpio+') · T=pad '+m.t_pad+' (GPIO'+m.t_gpio+') · BD=pad '+m.backdoor_pad+' (GPIO'+m.backdoor_gpio+') · chip '+m.chip_id)):'–');
 setText($('cjpages'),c.pages_done+' / '+c.total_pages+' pages ('+pct+'%)'+(c.slips?' · '+c.slips+' slip(s)':''));
 setText($('cjchip'),c.mac?('USER_ID '+c.user_id+' · BL_CONFIG '+c.bl_config+' · IEEE '+c.ieee_mac):'–');
