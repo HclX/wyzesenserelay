@@ -3420,14 +3420,14 @@ size_t cjtag_task_json(char *out, size_t cap)
         have_sbl_map ? saved_sbl_map.r_pad : -1, have_sbl_map ? saved_sbl_map.t_pad : -1,
         have_sbl_map ? saved_sbl_map.backdoor_pad : -1, r_gpio, t_gpio, bd_gpio,
         have_sbl_map ? saved_sbl_map.chip_id : 0u, mac_js, active_user_id, active_bl_config, active_ieee_mac,
-        pages_done_count, total_pages_target, current_page, slip_count, done_seq,
-        awaiting_detach ? "true" : "false", latest >= 0 ? "true" : "false",
-        latest >= 0 ? "true" : "false", latest, (unsigned)staged_bytes, staged_pages, staged_wipe_nv ? "true" : "false",
-        sname_js, smodel_js, identified ? "true" : "false", act_tr_names[id_transport], id_tck, id_tms,
-        (unsigned)history_count, (unsigned)STATION_DUMP_SLOTS, pool_used_count_locked(), (unsigned)STATION_POOL_SLOTS,
-        active_health.valid ? "true" : "false", mac_src, active_health.ccfg_mac_blank ? "true" : "false",
-        sbl_st_names[active_health.sbl_state], backed_up ? "true" : "false",
-        active_health.in_history ? "true" : "false", active_health.cached_slot, amodel_js, afw_js, ap0_js);
+        pages_done_count, total_pages_target, current_page, slip_count, done_seq, awaiting_detach ? "true" : "false",
+        latest >= 0 ? "true" : "false", latest >= 0 ? "true" : "false", latest, (unsigned)staged_bytes, staged_pages,
+        staged_wipe_nv ? "true" : "false", sname_js, smodel_js, identified ? "true" : "false",
+        act_tr_names[id_transport], id_tck, id_tms, (unsigned)history_count, (unsigned)STATION_DUMP_SLOTS,
+        pool_used_count_locked(), (unsigned)STATION_POOL_SLOTS, active_health.valid ? "true" : "false", mac_src,
+        active_health.ccfg_mac_blank ? "true" : "false", sbl_st_names[active_health.sbl_state],
+        backed_up ? "true" : "false", active_health.in_history ? "true" : "false", active_health.cached_slot, amodel_js,
+        afw_js, ap0_js);
 
     bool first = true;
     for (int i = 0; i < (int)STATION_DUMP_SLOTS && n + 160 < cap; i++) {

@@ -1296,7 +1296,8 @@ static esp_err_t cjtag_history_post(httpd_req_t *req)
         return httpd_resp_sendstr(req, msg);
     }
     if (req->content_len <= 0 || req->content_len > 16384) {
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "expected MAC / IEEE MAC list or JSON (up to 16384 bytes)");
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                                   "expected MAC / IEEE MAC list or JSON (up to 16384 bytes)");
     }
     char *body = malloc((size_t)req->content_len + 1);
     if (!body) {
