@@ -42,6 +42,13 @@ main{padding:18px 16px 40px}
 .split{display:grid;gap:16px}
 .split>div{min-width:0}
 @media(min-width:660px){.split{grid-template-columns:1fr 1fr}}
+.pair{display:grid;gap:14px;grid-column:1/-1;align-items:stretch}
+@media(min-width:780px){.pair{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
+.opts{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:4px 12px;margin-top:10px}
+.opts .check{margin-top:4px;font-size:13px}
+.trow{display:flex;align-items:center;gap:8px}
+.trow select{flex:1;min-width:0}
+.thint{font-size:12px;color:var(--warn);white-space:nowrap}
 @media(max-width:520px){
 .wrow{gap:6px}
 .wrow select.wsel{width:106px}
@@ -155,19 +162,18 @@ tr:last-child td{border-bottom:0}
 
 <section id=probe hidden><div class=grid>
 <div class="card wide">
-<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">
-<h2 style="margin:0">Provisioning station (one-shot 2-probe)</h2>
+<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+<h2 style="margin:0">Provisioning station</h2>
 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
 <span class=pill id=cjpwrpill><span class=dot></span><span id=cjpwrtxt>Power: auto</span></span>
 <button class="btn ghost" id=cjbench style="margin:0;padding:6px 12px;font-size:13px">Bench Power (3.3V): OFF</button>
 </div></div>
-<p class=note>One probe touch runs the full pipeline: <b>Identify</b> → <b>Auto-Dump</b> (skipped if already in NVS history) → <b>Safe Auto-Fix</b> (fill blank CCFG MAC from p29, enable SBL if 1→0) → <b>Flash staged image</b>. Dumps are deduplicated by 4 KB page hash in ESP32 flash (up to 64 sensors) until you click Export — no blocked browser popups.</p>
-<div class="split" style="margin-top:14px">
+<div class="split">
 <div>
 <div class=big id=cjstate>Ready</div>
-<div class=prog id=cjprog style="display:block;height:12px"><i id=cjbar></i></div>
-<div class=msg id=cjmsg>Select a transport (and optional firmware) then Arm One-Shot Provision.</div>
-<dl style="margin-top:14px">
+<div class=prog id=cjprog style="display:block;height:10px"><i id=cjbar></i></div>
+<div class=msg id=cjmsg>Select a transport, then Arm Provision, Dump Only, or Identify.</div>
+<dl style="margin-top:12px;font-size:14px">
 <dt>Sensor MAC</dt><dd id=cjmac>–</dd>
 <dt>Health</dt><dd id=cjhealth>–</dd>
 <dt>Transport / Pins</dt><dd id=cjpins>–</dd>
@@ -178,76 +184,76 @@ tr:last-child td{border-bottom:0}
 </div>
 <div>
 <label style="margin-top:0">Transport (2 hand probes)</label>
-<select id=cjtrans style="max-width:360px">
+<div class=trow>
+<select id=cjtrans>
 <option value=cjtag>2 probes: cJTAG (M, C) — auto-polarity</option>
 <option value=sbl2>2 probes: bootloader T/R — auto-polarity</option>
 <option value=ws>2 probes: W/S check (single-step only)</option>
 </select>
-<div id=cjpwrwarn class=warnbox hidden></div>
-<label>Fetch directly from OpenWyzeSense GitHub Release</label>
+<span id=cjtranshint class=thint hidden>Disarm to change</span>
+</div>
+<div id=cjpwrwarn class=warnbox hidden style="max-width:none"></div>
+<div class=opts>
+<label class=check><input type=checkbox id=cjautofix checked>Auto-fix safe CCFG</label>
+<label class=check><input type=checkbox id=cjforcedump>Force fresh dump</label>
+<label class=check><input type=checkbox id=cjwipe>Wipe NV page 30</label>
+<label class=check><input type=checkbox id=cjforceboard>Allow board mismatch</label>
+<label class=check><input type=checkbox id=cjsound checked>Audio cues</label>
+</div>
+<div class=btns style="margin-top:14px">
+<button class=btn id=cjarmprov>Arm Provision</button>
+<button class="btn ghost" id=cjarmdumponly>Dump Only</button>
+<button class="btn ghost" id=cjarmid>Identify</button>
+<button class="btn ghost" id=cjdisarm>Disarm</button>
+</div>
+<p class=hint style="margin-top:10px"><b>Arm Provision:</b> Identify → dump if new → auto-fix → flash staged image. <b>Dump Only:</b> skips flashing even when firmware is staged. Both auto re-arm after sensor removal.</p>
+</div>
+</div>
+</div>
+
+<div class=pair>
+<div class=card>
+<h2>Target firmware</h2>
+<label style="margin-top:0">Sensor type (OpenWyzeSense GitHub Release)</label>
 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-<select id=cjrelsensor style="flex:1;min-width:140px">
+<select id=cjrelsensor style="flex:1;min-width:160px">
 <option value=contact-v1>contact-v1 (Wyze v1 contact)</option>
 <option value=motion-v1>motion-v1 (Wyze v1 motion)</option>
 <option value=leak-v2>leak-v2 (Wyze v2 leak)</option>
 <option value=climate-v2>climate-v2 (Wyze v2 climate)</option>
 </select>
-<input type=text id=cjrelver placeholder="latest" style="width:92px;flex:none">
-<button class="btn ghost" id=cjrelbtn style="margin:0;padding:7px 12px">Fetch &amp; Stage</button>
+<input type=text id=cjrelver placeholder="latest" style="width:88px;flex:none">
+<button class="btn ghost" id=cjrelbtn style="margin:0;padding:8px 12px">Fetch &amp; Stage</button>
 </div>
 <label>Or upload local firmware (.bin, pages 0–29)</label>
 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-<input type=file id=cjfile accept=".bin" style="flex:1;min-width:180px">
+<input type=file id=cjfile accept=".bin" style="flex:1;min-width:160px">
 <button class="btn ghost" id=cjstagebtn style="margin:0;padding:7px 12px">Stage</button>
 <button class="btn ghost" id=cjstageclr style="margin:0;padding:7px 12px" hidden>Clear</button>
 </div>
 <div class=msg id=cjrelmsg></div>
-<label class=check><input type=checkbox id=cjautofix checked>Auto-fix safe CCFG issues (no page erase)</label>
-<label class=check><input type=checkbox id=cjwipe>Wipe NV page 30 (0x1E000) when flashing</label>
-<label class=check><input type=checkbox id=cjforcedump>Force fresh dump even if sensor is in NVS history</label>
-<label class=check><input type=checkbox id=cjforceboard>Allow flashing even if detected board differs from staged image</label>
-<label class=check><input type=checkbox id=cjsound checked>Audio cues (lock, page ticks, slip, done)</label>
-<div class=btns style="margin-top:14px">
-<button class=btn id=cjarmprov>Arm One-Shot Provision</button>
-<button class="btn ghost" id=cjdisarm>Disarm</button>
-</div>
-</div>
-</div>
-<details open id=cjpaddet style="margin-top:14px"><summary id=cjpadsum>Test pads — contact-v1 (Wyze v1 contact)</summary>
-<div style="display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap;margin-top:10px">
-<img id=cjpadimg src="/pads/contact-v1.jpg" alt="Test pads" style="max-width:520px;width:100%;height:auto;border:1px solid var(--line);border-radius:8px;background:var(--bg)">
-<div id=cjpadnote class=note style="flex:1;min-width:220px;margin:0"></div>
-</div>
-</details>
+<p class=hint>Staged firmware persists across reboots (stored in the inactive OTA partition) and is ignored when using <b>Dump Only</b> or <b>Identify</b>.</p>
 </div>
 
 <div class=card>
-<h2>One-click CCFG repair (cJTAG)</h2>
-<p class=note>Fix missing/corrupt CCFG MAC or disabled SBL in a single guarded cJTAG touch (auto-dumps first if not backed up; merges MAC + SBL into one write with rollback protection).</p>
-<div id=cjrepdiag class=warnbox hidden style="max-width:none"></div>
-<label>Target 8-hex MAC (optional; blank = keep or copy from page 29)</label>
-<div style="display:flex;gap:8px;align-items:center">
-<input type=text id=cjrepmac maxlength=8 placeholder="e.g. 77A1B2C3 or blank" style="flex:1;text-transform:uppercase">
-<button class="btn ghost" id=cjrepfcfg style="margin:0;padding:8px 10px;font-size:13px">Use FCFG1</button>
-</div>
-<label class=check><input type=checkbox id=cjrepsbl checked>Enable ROM SBL (BL_CONFIG → 0xC5FE01C5, DIO1 low)</label>
-<label class=check><input type=checkbox id=cjrepflash>Flash staged firmware right after repair</label>
-<div class=btns>
-<button class=btn id=cjarmrep>Arm One-Click Repair</button>
+<h2 id=cjpadsum>Test pads — contact-v1 (Wyze v1 contact)</h2>
+<img id=cjpadimg src="/pads/contact-v1.jpg" alt="Test pads" style="width:100%;height:auto;border:1px solid var(--line);border-radius:8px;background:var(--bg);display:block">
+<div id=cjpadnote class=hint style="margin-top:8px"></div>
 </div>
 </div>
 
-<div class=card>
-<h2>Cached dumps (<span id=cjdmpcnt>0</span> / <span id=cjdmpmax>64</span> · pool <span id=cjpool>0/288</span> pages) &amp; NVS history (<span id=cjhistcnt>0</span>)</h2>
-<p class=note>Dumps persist in ESP32 flash across reboots &amp; IP changes. Click Export when your hands are free — exported sensors are automatically saved to NVS history.</p>
-<div class=btns>
+<div class="card wide">
+<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:6px">
+<h2 style="margin:0">Cached dumps (<span id=cjdmpcnt>0</span> / <span id=cjdmpmax>64</span> · pool <span id=cjpool>0/288</span> pages) &amp; NVS history (<span id=cjhistcnt>0</span>)</h2>
+<div class=btns style="margin-top:0">
 <button class=btn id=cjexpunexp disabled>Export New (.tar)</button>
 <button class="btn ghost" id=cjexpall disabled>Export All (.tar)</button>
 <button class="btn ghost" id=cjclrexp disabled>Clear Exported</button>
 <button class="btn ghost" id=cjclrall disabled>Clear All</button>
-</div>
+</div></div>
+<p class=hint style="margin-top:0">Dumps persist in ESP32 flash across reboots &amp; IP changes. Exporting automatically records sensors in NVS history.</p>
 <div id=cjdmptblwrap hidden style="overflow-x:auto;margin-top:10px">
-<table><thead><tr><th>Slot</th><th>MAC</th><th>Type / FW</th><th>Status</th><th></th></tr></thead>
+<table style="width:100%"><thead><tr><th>Slot</th><th>MAC</th><th>Type / FW</th><th>Status</th><th></th></tr></thead>
 <tbody id=cjdmptbl></tbody></table>
 </div>
 <p class=hint id=cjdmpempty>No dumps cached in ESP32 flash.</p>
@@ -266,21 +272,36 @@ tr:last-child td{border-bottom:0}
 </details>
 </div>
 
-<div class="card wide">
-<details><summary>Wiring &amp; legacy single-step tools (Identify / Dump / Enable SBL / W/S)</summary>
-<div class=split style="margin-top:10px">
+<div class=pair>
+<div class=card>
+<h2>One-click CCFG repair (cJTAG)</h2>
+<p class=note>Fix missing/corrupt CCFG MAC or disabled SBL in a single guarded cJTAG touch (auto-dumps first if not backed up; rollback protected).</p>
+<div id=cjrepdiag class=warnbox hidden style="max-width:none"></div>
+<label>Target 8-hex MAC (optional; blank = keep or copy from page 29)</label>
+<div style="display:flex;gap:8px;align-items:center">
+<input type=text id=cjrepmac maxlength=8 placeholder="e.g. 77A1B2C3 or blank" style="flex:1;text-transform:uppercase">
+<button class="btn ghost" id=cjrepfcfg style="margin:0;padding:8px 10px;font-size:13px">Use FCFG1</button>
+</div>
+<label class=check><input type=checkbox id=cjrepsbl checked>Enable ROM SBL (BL_CONFIG → 0xC5FE01C5, DIO1 low)</label>
+<label class=check><input type=checkbox id=cjrepflash>Flash staged firmware right after repair</label>
+<div class=btns>
+<button class=btn id=cjarmrep>Arm One-Click Repair</button>
+</div>
+</div>
+
+<div class=card>
+<details><summary>Wiring &amp; legacy single-step tools</summary>
+<div style="margin-top:10px">
 <div class=wiring></div>
-<div>
-<dl><dt>Identified pins</dt><dd id=cjident>–</dd><dt>SBL pad map</dt><dd id=cjsblmap>–</dd></dl>
+<dl style="margin-top:10px"><dt>Identified pins</dt><dd id=cjident>–</dd><dt>SBL pad map</dt><dd id=cjsblmap>–</dd></dl>
 <div class=btns style="margin-top:12px">
-<button class="btn ghost" id=cjarmid>Identify only</button>
-<button class="btn ghost" id=cjarmdump disabled>Dump only</button>
+<button class="btn ghost" id=cjarmdump disabled>Dump (after Identify)</button>
 <button class="btn ghost" id=cjarmbl disabled>Enable SBL only</button>
 </div>
 <p class=hint>Four wires: <b>+</b> (switched supply GPIO) and <b>−</b> (GND) clipped to battery holder (battery out), plus two hand probes on <b>M/C</b> (cJTAG) or <b>T/R</b> (bootloader). Use <b>Bench Power</b> above when powering a low-battery sensor for OTA.</p>
 </div>
-</div>
 </details>
+</div>
 </div>
 </div></section>
 
@@ -570,6 +591,10 @@ cjBenchOn=!!c.bench_power;
 $('cjpwrpill').className='pill '+(c.power_on?'ok':'');
 setText($('cjpwrtxt'),c.bench_power?'Power: 3.3V ON (Bench)':c.power_on?'Power: ON (Active)':'Power: auto');
 setText($('cjbench'),c.bench_power?'Bench Power (3.3V): ON':'Bench Power (3.3V): OFF');
+const active=(c.state=='armed'||c.state=='running'||c.state=='slipped'||!!c.awaiting_detach);
+$('cjtrans').disabled=active;
+$('cjtranshint').hidden=!active;
+if(active&&c.transport&&c.transport!='auto'&&c.transport!='sbl'){$('cjtrans').value=c.transport}
 const tr=c.active_transport&&c.active_transport!='none'?c.active_transport:(c.transport||'cjtag');
 const runLbl=c.phase=='dump'?'Dumping…':c.phase=='repair'?'Repairing CCFG…':c.phase=='flash'?'Flashing…':
 c.mode=='dump'?'Dumping…':c.mode=='enable_sbl'?'Enabling SBL…':'Running…';
@@ -582,10 +607,13 @@ setText($('cjident'),!c.identified?'–':withWire(c.id_transport=='cjtag'?
 ('SBL: RX = GPIO'+c.sbl_map.r_gpio+' · TX = GPIO'+c.sbl_map.t_gpio+' · BD = GPIO'+c.sbl_map.backdoor_gpio)));
 if(typeof c.power_detected=='boolean'){powerDetected=c.power_detected;updatePwrWarn()}
 const pwrOk=!needsSwitchedPwr()||powerDetected||cjBenchOn;
-$('cjarmprov').disabled=$('cjtrans').value=='ws'||!pwrOk;
-$('cjarmid').disabled=!pwrOk;
-$('cjarmdump').disabled=!(c.identified&&(c.id_transport!='sbl'||powerDetected||cjBenchOn));
-$('cjarmbl').disabled=!(c.identified&&c.id_transport=='cjtag');
+const busy=(c.state=='running'||c.state=='slipped');
+$('cjarmprov').disabled=busy||$('cjtrans').value=='ws'||!pwrOk;
+$('cjarmdumponly').disabled=busy||$('cjtrans').value=='ws'||!pwrOk;
+$('cjarmid').disabled=busy||!pwrOk;
+$('cjdisarm').disabled=!active;
+$('cjarmdump').disabled=!(c.identified&&!busy&&(c.id_transport!='sbl'||powerDetected||cjBenchOn));
+$('cjarmbl').disabled=!(c.identified&&!busy&&c.id_transport=='cjtag');
 setText($('cjstate'),labels[c.state]||c.state);
 const pct=c.total_pages?Math.round(100*c.pages_done/c.total_pages):0;
 $('cjbar').style.width=pct+'%';
@@ -661,11 +689,13 @@ const q='arm=0&name='+encodeURIComponent(f.name.slice(0,60))+($('cjwipe').checke
 upload('/cjtag/stage?'+q,'image',f,$('cjprog'),$('cjrelmsg'),$('cjstagebtn'),()=>pollCjtag())};
 $('cjstageclr').onclick=async()=>{const r=await fetch('/cjtag/stage?clear=1',{method:'POST'});
 showMsg($('cjrelmsg'),r.ok,(await r.text()).trim());pollCjtag()};
-$('cjarmprov').onclick=async()=>{tone(520,60,0,'sine');
+function armProvision(doFlash){tone(520,60,0,'sine');
 const q=cjQuery()+'&auto_fix='+($('cjautofix').checked?1:0)+'&force_dump='+($('cjforcedump').checked?1:0)+
-'&flash=1'+($('cjwipe').checked?'&nv=wipe':'')+($('cjforceboard').checked?'&force_board=1':'');
-const r=await fetch('/cjtag/provision?'+q,{method:'POST'});const t=(await r.text()).trim();
-showMsg($('cjmsg'),r.ok,withWire(t));if(r.ok){cjLastState='armed';cjLastPage=0;pollCjtag()}};
+'&flash='+(doFlash?1:0)+(doFlash&&$('cjwipe').checked?'&nv=wipe':'')+(doFlash&&$('cjforceboard').checked?'&force_board=1':'');
+fetch('/cjtag/provision?'+q,{method:'POST'}).then(async r=>{const t=(await r.text()).trim();
+showMsg($('cjmsg'),r.ok,withWire(t));if(r.ok){cjLastState='armed';cjLastPage=0;pollCjtag()}})}
+$('cjarmprov').onclick=()=>armProvision(true);
+$('cjarmdumponly').onclick=()=>armProvision(false);
 $('cjrepfcfg').onclick=()=>{$('cjrepmac').value='FCFG1'};
 $('cjarmrep').onclick=async()=>{const mac=$('cjrepmac').value.trim();
 if(!confirm('Arm One-Click CCFG Repair over cJTAG?\n\nAuto-dumps first if not backed up, then applies CCFG MAC'+(mac?' ('+mac+')':'')+' and/or SBL repair with rollback guard.'))return;
