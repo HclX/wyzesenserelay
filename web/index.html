@@ -213,6 +213,12 @@ tr:last-child td{border-bottom:0}
 </div>
 </div>
 </div>
+<details open id=cjpaddet style="margin-top:14px"><summary id=cjpadsum>Test pads — contact-v1 (Wyze v1 contact)</summary>
+<div style="display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap;margin-top:10px">
+<img id=cjpadimg src="/pads/contact-v1.jpg" alt="Test pads" style="max-width:520px;width:100%;height:auto;border:1px solid var(--line);border-radius:8px;background:var(--bg)">
+<div id=cjpadnote class=note style="flex:1;min-width:220px;margin:0"></div>
+</div>
+</details>
 </div>
 
 <div class=card>
@@ -597,7 +603,7 @@ parts.push(h.in_history?'Backed up (NVS)':h.cached_slot>=0?'Cached (slot #'+(h.c
 setText($('cjhealth'),parts.join(' · '));
 const mk=c.mac+':'+(h.model||'');
 if(h.model&&mk!=cjLastModelKey&&['contact-v1','motion-v1','leak-v2','climate-v2'].includes(h.model)){
-cjLastModelKey=mk;$('cjrelsensor').value=h.model}
+cjLastModelKey=mk;$('cjrelsensor').value=h.model;updatePadView()}
 const needRep=(h.mac_source!='ccfg'||h.sbl_state!='ok');
 $('cjrepdiag').hidden=!needRep;
 if(needRep){$('cjrepdiag').className='warnbox';
@@ -623,6 +629,20 @@ if(c.done_seq!=cjLastDoneSeq&&(c.state=='done'||cjLastState=='running')){
 cjLastDoneSeq=c.done_seq;tone(523,110,0,'triangle');tone(659,110,120,'triangle');tone(1046,260,240,'triangle')}
 cjLastState=c.state;cjLastPage=c.pages_done}catch(_){}}
 setInterval(pollCjtag,350);
+const PAD_INFO={
+'contact-v1':{title:'contact-v1 (Wyze v1 contact)',img:'/pads/contact-v1.jpg',
+note:'<b>Battery side (battery out):</b> V+ (pink) 3.3 V · V− / VBAT− (dark red) GND · <b>M</b> (purple) cJTAG TMSC · <b>C</b> (red) cJTAG TCKC · <b>S</b> (green) RESET_N · <b>R</b> (grey-blue) DIO1 RX / SBL backdoor · <b>T</b> (yellow-green) DIO0 TX.'},
+'leak-v2':{title:'leak-v2 (Wyze v2 leak)',img:'/pads/leak-v2.jpg',
+note:'<b>CR2450 battery bay (6 pads, battery out):</b> VCC (+3 V) · GND (center ring &amp; inner pad) · <b>T</b> (DIO0) UART0 TX · <b>R</b> (DIO1) UART0 RX / ROM SBL backdoor (active low). MAC is preserved on Page 29.'},
+'motion-v1':{title:'motion-v1 (Wyze v1 motion)',img:'',
+note:'No test pad photo is archived for <b>motion-v1</b> yet. Use 2-pin cJTAG (M/C) or ROM SBL (R/DIO1 + T/DIO0) with battery out and controlled 3.3 V supply.'},
+'climate-v2':{title:'climate-v2 (Wyze v2 climate)',img:'',
+note:'No test pad photo is archived for <b>climate-v2</b> yet. ROM SBL is enabled from factory (<b>DIO0</b> TX, <b>DIO1</b> RX active-low SBL backdoor). MAC is preserved on Page 29.'}};
+function updatePadView(){const k=$('cjrelsensor').value||'contact-v1';const info=PAD_INFO[k]||PAD_INFO['contact-v1'];
+setText($('cjpadsum'),'Test pads — '+info.title);
+const im=$('cjpadimg');if(info.img){if(im.getAttribute('src')!=info.img)im.src=info.img;im.hidden=false}else{im.hidden=true;im.removeAttribute('src')}
+$('cjpadnote').innerHTML=info.note}
+$('cjrelsensor').onchange=updatePadView;updatePadView();
 $('cjtrans').onchange=()=>{updatePwrWarn();pollCjtag()};
 $('cjbench').onclick=async()=>{const want=cjBenchOn?0:1;
 const r=await fetch('/cjtag/power?on='+want,{method:'POST'});const t=(await r.text()).trim();

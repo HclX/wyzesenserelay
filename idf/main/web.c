@@ -53,10 +53,33 @@ static char last_flash[160] = "none since start";
 extern const char index_html_start[] asm("_binary_index_html_start");
 extern const char index_html_end[] asm("_binary_index_html_end");
 
+// embedded test pad reference photos (idf/main/img/, EMBED_FILES)
+extern const char pads_contact_v1_start[] asm("_binary_pads_contact_v1_jpg_start");
+extern const char pads_contact_v1_end[] asm("_binary_pads_contact_v1_jpg_end");
+extern const char pads_leak_v2_start[] asm("_binary_pads_leak_v2_jpg_start");
+extern const char pads_leak_v2_end[] asm("_binary_pads_leak_v2_jpg_end");
+
 static esp_err_t page_get(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/html");
     return httpd_resp_send(req, index_html_start, index_html_end - index_html_start - 1);
+}
+
+static esp_err_t send_pad_jpg(httpd_req_t *req, const char *start, const char *end)
+{
+    httpd_resp_set_type(req, "image/jpeg");
+    httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=86400");
+    return httpd_resp_send(req, start, end - start);
+}
+
+static esp_err_t pads_contact_v1_get(httpd_req_t *req)
+{
+    return send_pad_jpg(req, pads_contact_v1_start, pads_contact_v1_end);
+}
+
+static esp_err_t pads_leak_v2_get(httpd_req_t *req)
+{
+    return send_pad_jpg(req, pads_leak_v2_start, pads_leak_v2_end);
 }
 
 // a JSON string of s into out: quotes, backslashes and control characters escaped
@@ -1391,6 +1414,8 @@ void web_start(void)
         {.uri = "/cjtag/dumps/clear", .method = HTTP_POST, .handler = cjtag_dumps_clear_post},
         {.uri = "/cjtag/history", .method = HTTP_GET, .handler = cjtag_history_get},
         {.uri = "/cjtag/history", .method = HTTP_POST, .handler = cjtag_history_post},
+        {.uri = "/pads/contact-v1.jpg", .method = HTTP_GET, .handler = pads_contact_v1_get},
+        {.uri = "/pads/leak-v2.jpg", .method = HTTP_GET, .handler = pads_leak_v2_get},
         {.uri = "/wires", .method = HTTP_POST, .handler = wires_post},
     };
     for (size_t i = 0; i < sizeof uris / sizeof uris[0]; i++) {
