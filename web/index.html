@@ -634,8 +634,8 @@ const PAD_INFO={
 note:'<b>Battery side (battery out):</b> V+ (pink) 3.3 V · V− / VBAT− (dark red) GND · <b>M</b> (purple) cJTAG TMSC · <b>C</b> (red) cJTAG TCKC · <b>S</b> (green) RESET_N · <b>R</b> (grey-blue) DIO1 RX / SBL backdoor · <b>T</b> (yellow-green) DIO0 TX.'},
 'leak-v2':{title:'leak-v2 (Wyze v2 leak)',img:'/pads/leak-v2.jpg',
 note:'<b>CR2450 battery bay (6 pads, battery out):</b> VCC (+3 V) · GND (center ring &amp; inner pad) · <b>T</b> (DIO0) UART0 TX · <b>R</b> (DIO1) UART0 RX / ROM SBL backdoor (active low). MAC is preserved on Page 29.'},
-'motion-v1':{title:'motion-v1 (Wyze v1 motion)',img:'',
-note:'No test pad photo is archived for <b>motion-v1</b> yet. Use 2-pin cJTAG (M/C) or ROM SBL (R/DIO1 + T/DIO0) with battery out and controlled 3.3 V supply.'},
+'motion-v1':{title:'motion-v1 (Wyze v1 motion)',img:'/pads/motion-v1.jpg',
+note:'<b>Battery bay (battery out, rotated upright):</b> V+ side spring clip · VBAT− / V− GND · <b>M</b> cJTAG TMSC · <b>C</b> cJTAG TCKC · <b>R</b> DIO1 RX / SBL backdoor (active low) · <b>T</b> DIO0 TX · <b>S</b> RESET_N. Some units ship with SBL disabled — use cJTAG to back up &amp; enable.'},
 'climate-v2':{title:'climate-v2 (Wyze v2 climate)',img:'/pads/climate-v2.jpg',
 note:'<b>CR2450 battery bay (battery out):</b> VCC (+3.3 V) side spring tab · VBAT− / GND center clip &amp; adjacent pad · <b>T</b> (DIO0) UART0 TX · <b>R</b> (DIO1) UART0 RX / ROM SBL backdoor (active low). MAC is preserved on Page 29.'}};
 function updatePadView(){const k=$('cjrelsensor').value||'contact-v1';const info=PAD_INFO[k]||PAD_INFO['contact-v1'];

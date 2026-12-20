@@ -3,6 +3,7 @@ idf_component_register(SRCS "main.c" "settings.c" "net.c" "contact.c" "relay_tas
                        INCLUDE_DIRS "."
                        EMBED_TXTFILES "../../web/index.html"  # the page shared with the ESP8266 build
                        EMBED_FILES "img/pads_contact_v1.jpg" "img/pads_leak_v2.jpg" "img/pads_climate_v2.jpg"
+                                   "img/pads_motion_v1.jpg"
                        REQUIRES ows_core nvs_flash esp_wifi esp_netif esp_event esp_http_server esp_http_client
                                 app_update esp_partition esp_driver_uart esp_driver_gpio esp_timer esp_adc mbedtls)
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wall -Wextra -Werror)  # as the rest of our C
