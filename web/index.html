@@ -636,8 +636,8 @@ note:'<b>Battery side (battery out):</b> V+ (pink) 3.3 V · V− / VBAT− (dark
 note:'<b>CR2450 battery bay (6 pads, battery out):</b> VCC (+3 V) · GND (center ring &amp; inner pad) · <b>T</b> (DIO0) UART0 TX · <b>R</b> (DIO1) UART0 RX / ROM SBL backdoor (active low). MAC is preserved on Page 29.'},
 'motion-v1':{title:'motion-v1 (Wyze v1 motion)',img:'',
 note:'No test pad photo is archived for <b>motion-v1</b> yet. Use 2-pin cJTAG (M/C) or ROM SBL (R/DIO1 + T/DIO0) with battery out and controlled 3.3 V supply.'},
-'climate-v2':{title:'climate-v2 (Wyze v2 climate)',img:'',
-note:'No test pad photo is archived for <b>climate-v2</b> yet. ROM SBL is enabled from factory (<b>DIO0</b> TX, <b>DIO1</b> RX active-low SBL backdoor). MAC is preserved on Page 29.'}};
+'climate-v2':{title:'climate-v2 (Wyze v2 climate)',img:'/pads/climate-v2.jpg',
+note:'<b>CR2450 battery bay (battery out):</b> VCC (+3.3 V) side spring tab · VBAT− / GND center clip &amp; adjacent pad · <b>T</b> (DIO0) UART0 TX · <b>R</b> (DIO1) UART0 RX / ROM SBL backdoor (active low). MAC is preserved on Page 29.'}};
 function updatePadView(){const k=$('cjrelsensor').value||'contact-v1';const info=PAD_INFO[k]||PAD_INFO['contact-v1'];
 setText($('cjpadsum'),'Test pads — '+info.title);
 const im=$('cjpadimg');if(info.img){if(im.getAttribute('src')!=info.img)im.src=info.img;im.hidden=false}else{im.hidden=true;im.removeAttribute('src')}
