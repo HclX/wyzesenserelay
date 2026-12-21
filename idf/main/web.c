@@ -64,6 +64,12 @@ extern const char pads_climate_v2_start[] asm("_binary_pads_climate_v2_jpg_start
 extern const char pads_climate_v2_end[] asm("_binary_pads_climate_v2_jpg_end");
 extern const char pads_motion_v1_start[] asm("_binary_pads_motion_v1_jpg_start");
 extern const char pads_motion_v1_end[] asm("_binary_pads_motion_v1_jpg_end");
+extern const char pads_motion_v2_start[] asm("_binary_pads_motion_v2_jpg_start");
+extern const char pads_motion_v2_end[] asm("_binary_pads_motion_v2_jpg_end");
+extern const char pads_contact_v2_start[] asm("_binary_pads_contact_v2_jpg_start");
+extern const char pads_contact_v2_end[] asm("_binary_pads_contact_v2_jpg_end");
+extern const char pads_keypad_start[] asm("_binary_pads_keypad_jpg_start");
+extern const char pads_keypad_end[] asm("_binary_pads_keypad_jpg_end");
 
 static esp_err_t page_get(httpd_req_t *req)
 {
@@ -96,6 +102,21 @@ static esp_err_t pads_climate_v2_get(httpd_req_t *req)
 static esp_err_t pads_motion_v1_get(httpd_req_t *req)
 {
     return send_pad_jpg(req, pads_motion_v1_start, pads_motion_v1_end);
+}
+
+static esp_err_t pads_motion_v2_get(httpd_req_t *req)
+{
+    return send_pad_jpg(req, pads_motion_v2_start, pads_motion_v2_end);
+}
+
+static esp_err_t pads_contact_v2_get(httpd_req_t *req)
+{
+    return send_pad_jpg(req, pads_contact_v2_start, pads_contact_v2_end);
+}
+
+static esp_err_t pads_keypad_get(httpd_req_t *req)
+{
+    return send_pad_jpg(req, pads_keypad_start, pads_keypad_end);
 }
 
 // what the page shows (matching the ESP8266 build's /api/status)
@@ -1407,6 +1428,9 @@ void web_start(void)
         {.uri = "/pads/leak-v2.jpg", .method = HTTP_GET, .handler = pads_leak_v2_get},
         {.uri = "/pads/climate-v2.jpg", .method = HTTP_GET, .handler = pads_climate_v2_get},
         {.uri = "/pads/motion-v1.jpg", .method = HTTP_GET, .handler = pads_motion_v1_get},
+        {.uri = "/pads/motion-v2.jpg", .method = HTTP_GET, .handler = pads_motion_v2_get},
+        {.uri = "/pads/contact-v2.jpg", .method = HTTP_GET, .handler = pads_contact_v2_get},
+        {.uri = "/pads/keypad.jpg", .method = HTTP_GET, .handler = pads_keypad_get},
         {.uri = "/wires", .method = HTTP_POST, .handler = wires_post},
     };
     for (size_t i = 0; i < sizeof uris / sizeof uris[0]; i++) {
