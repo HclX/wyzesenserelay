@@ -16,7 +16,7 @@ Broken out from [`HclX/openwyzesense`](https://github.com/HclX/openwyzesense) (`
 - `idf/`: ESP-IDF firmware (`esp32s3` and classic `esp32`).
 - `esp8266/`: PlatformIO Arduino firmware (`d1_mini` / NodeMCU ESP8266).
 - `firmware/`: Embedded CC1310 gateway firmware image (`gateway-contact-v1-app.bin`).
-- `tools/`: Build, lint, coverage, and SBL helper scripts (`idf.sh`, `pio.sh`, `lint.sh`, `coverage.sh`, `toolchain.sh`, `uart_sbl.py`, `image_id.py`, `stock_partition.py`).
+- `tools/`: Build, lint, coverage, and SBL helper scripts (`idf.sh`, `pio.sh`, `lint.sh`, `coverage.sh`, `toolchain.sh`, `uart_sbl.py`, `image_id.py`, `stock_partition.py`, `update_gateway.py`: the carried gateway image from the latest openwyzesense release).
 - `tests/`: Pytest suite for `ows-sbl`, `ows-gwsync`, `uart_sbl.py`, `image_id.py`, and `stock_partition.py`.
 
 ## Common Commands

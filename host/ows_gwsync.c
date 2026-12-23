@@ -199,11 +199,11 @@ int main(int argc, char **argv)
     static sbl_t s;
     static uint8_t page[SBL_PAGE];
     static gwsync_report_t r;
-    static const char *names[] = {"same", "updated", "failed", "refused"};
+    static const char *names[] = {"same", "updated", "failed", "refused", "newer"};
     gwsync_result_t res =
         skip ? gwsync_probe(&io, (uint32_t)image_len, page, &r) : gwsync_run(&io, (uint32_t)image_len, &s, page, &r);
     printf("result: %s\nanswered: %s\nstock: %s\ncarried: %s\nrunning: %s\nmac: %s\njunk: %lu\nmessage: %s\n",
            names[res], r.answered ? "yes" : "no", r.stock ? "yes" : "no", r.carried.version, r.running.version,
            r.mac[0] ? r.mac : "-", (unsigned long)r.junk, r.msg);
-    return res == GWSYNC_SAME || res == GWSYNC_UPDATED ? 0 : 1;
+    return res == GWSYNC_FAILED || res == GWSYNC_REFUSED ? 1 : 0;
 }

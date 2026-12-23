@@ -61,9 +61,10 @@ flowchart TD
 
 ### 2. Contact Sync & Bootloader (`contact/`)
 
-- **Startup sync (`gwsync.c`):** Unless `skip_gwsync` is set (`POST /contact/gwsync?skip=1`), queries the contact's build info (`0x53F0` sub-ID `0x02` `OWS_SUB_BUILD_INFO`) and MAC (`0x4304`) before starting the relay. If the image ID differs or the contact does not answer:
+- **Startup sync (`gwsync.c`):** Unless `skip_gwsync` is set (`POST /contact/gwsync?skip=1`), queries the contact's build info (`0x53F0` sub-ID `0x02` `OWS_SUB_BUILD_INFO`) and MAC (`0x4304`) before starting the relay. A gateway whose version is newer than the carried image stays (result `newer`): an update from wyzesense2mqtt-rs survives the next start, also with the sync on. If the image ID differs otherwise, or the contact does not answer:
   1. In `auto` (default) or `cjtag` mode, attempts 2-pin cJTAG (`M`/`C`) flash first.
   2. Falls back to ROM serial bootloader (`sbl.c` `sbl_stream_*` page-by-page streaming, zero 120 KB RAM buffer): tries 4-wire software SBL (`0x53F0` sub-ID `0x05` `OWS_SUB_ENTER_SBL`) first, then hardware `R` (DIO1 backdoor `0xC5FE01C5`) + `S` / power-cycle entry.
+- **Carried image:** openwyzesense's released `gateway-contact-v1`. `tools/update_gateway.py` takes the latest release (SHA-256 from its `manifest.json`); run it before a relay release. CI warns when a newer one is out.
 - **Image IDs:** Computed from code hash (`tools/image_id.py`), so relay OTA updates that do not change `gateway-contact-v1-app.bin` skip reflashing the CC1310.
 - **Live NV (`gwnv.c`):** Zero-ladder NV JSON export/import over `0x53F0` sub-IDs `0x04` / `0x06`. The document carries each sensor's `secure` mark (gateways from v0.2.15 on; an older one is read and written without it).
   - Import: the gateway's `CLEAR` erases the old table at once, so the relay reads that table first, writes the new one, reads it back and compares. If a step fails, the whole write is tried once more, then the old table is written back (up to 3 times) and compared too. The answer says what the gateway has now: the new table, the old one, or (it stopped answering) neither.

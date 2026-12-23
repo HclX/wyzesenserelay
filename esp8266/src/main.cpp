@@ -1323,7 +1323,7 @@ void api_status()
              (unsigned long)buffer.dropped_total, buffer.count, (unsigned long)bytes_to_contact,
              (unsigned long)bytes_from_contact, (unsigned long)(now / 1000), (unsigned long)ESP.getFreeHeap());
     b += n;
-    static const char *results[] = {"same", "updated", "failed", "refused"};
+    static const char *results[] = {"same", "updated", "failed", "refused", "newer"};
     const char *cmac = sbl.mac[0] ? sbl.mac : (gw_report.mac[0] ? gw_report.mac : buffer.gateway_mac);
     b += ",\"log\":" + js(last_log) + ",\"flash\":" + js(last_flash) + ",\"contact_mac\":" + js(cmac);
     b += ",\"wires\":{\"power\":" + js(settings.wires.power) + ",\"minus\":" + js(settings.wires.minus) +

@@ -2,7 +2,8 @@
 // it asks the gateway for page 0 of its build info block (OWS_SUB_BUILD_INFO) and compares the image IDs. On a
 // difference it reflashes the contact (sbl.c: pages 0-29 only, the NV page with the sensors and the CCFG with the MAC
 // kept). When the gateway does not answer (older firmware, stock, a hung board), the bootloader's CRC32 of the image's
-// range decides, so an image already there is not written again. Once per call; the caller calls it once per boot.
+// range decides, so an image already there is not written again. A gateway that says it is newer than the carried image
+// stays: an update from the server must survive the next start. Once per call; the caller calls it once per boot.
 // Portable C: the platform gives the UART, the S pad and the carried image's bytes, and optionally the
 // contact's debug port (cJTAG on its M and C pads, #81): then the reflash can go that way instead (transport).
 #pragma once
@@ -46,6 +47,7 @@ typedef enum {
     GWSYNC_UPDATED,  // reflashed, and it now answers with the carried image's ID
     GWSYNC_FAILED,   // a write or the check after it failed: the next start tries again
     GWSYNC_REFUSED,  // not tried: the carried image is not a gateway, or the contact has no usable bootloader
+    GWSYNC_NEWER,    // the contact runs a newer gateway than the carried one: nothing written
 } gwsync_result_t;
 
 typedef struct {
@@ -63,6 +65,10 @@ typedef struct {
 // image_len: the carried image's length (a multiple of 4, at most pages 0-29). sbl and page (SBL_PAGE bytes) are the
 // caller's: large for a small stack.
 gwsync_result_t gwsync_run(const gwsync_io_t *io, uint32_t image_len, sbl_t *sbl, uint8_t *page, gwsync_report_t *r);
+
+// Whether version a ("v0.2.24", "v0.2.24+3", "v0.2.24-3-gabcdef": 3 commits after it) is newer than b. False when
+// either has no version number: then the carried image goes in, as for any other image.
+bool gwsync_version_newer(const char *a, const char *b);
 
 // Safe-mode check when startup auto-sync is paused (skip_gwsync): resets the contact and queries its build info
 // read-only without ever entering the ROM bootloader or writing flash.

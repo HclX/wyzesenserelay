@@ -581,8 +581,24 @@ static void test_gwsync_same_code_reports_its_own_version(void)
     CHECK(!strcmp(rep.running.version, "v0.2.0") && strstr(rep.msg, "runs the carried gateway v0.2.0") != NULL);
 }
 
+static void test_gwsync_version_newer(void)
+{
+    static const char *const up[] = {"v0.2.7", "v0.2.7-79-gdeadbee", "v0.2.24", "v0.2.24+1", "v0.10.0", "v1.0.0"};
+    size_t n = sizeof up / sizeof up[0];
+    for (size_t i = 0; i < n; i++) {
+        for (size_t k = 0; k < n; k++) {
+            CHECK(gwsync_version_newer(up[i], up[k]) == (i > k));
+        }
+    }
+    CHECK(!gwsync_version_newer("v0.2.24-rc1", "v0.2.24") && !gwsync_version_newer("v0.2.24-dirty", "v0.2.24"));
+    // not a version: never newer, so the carried image goes in
+    CHECK(!gwsync_version_newer("", "v0.2.24") && !gwsync_version_newer("9.9", "v0.2.24"));
+    CHECK(!gwsync_version_newer("0.0.0.47 V1.8 Gateway GW3U", "v0.2.24") && !gwsync_version_newer("v9.9.9", "dev"));
+}
+
 int main(void)
 {
+    test_gwsync_version_newer();
     test_json_validation();
     test_64_sensor_import_export_roundtrip();
     test_import_is_all_or_nothing();

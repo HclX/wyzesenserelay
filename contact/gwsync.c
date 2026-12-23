@@ -2,6 +2,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "host_proto.h"
@@ -432,6 +433,51 @@ static bool flash(const gwsync_io_t *io, uint32_t len, sbl_t *sbl, uint8_t *page
 
 static gwsync_result_t check_new(const gwsync_io_t *io, gwsync_report_t *r, const char *want, bool carried_stock);
 
+// major, minor, patch, commits after it ("-3-gabcdef", "+3"; 0 for "-rc1"); false if s does not start with "v1.2.3"
+static bool version_numbers(const char *s, unsigned long v[4])
+{
+    s += *s == 'v';
+    for (int i = 0; i < 3; i++) {
+        char *end;
+        if (*s < '0' || *s > '9') {
+            return false;
+        }
+        v[i] = strtoul(s, &end, 10);
+        if (i < 2 && *end != '.') {
+            return false;
+        }
+        s = end + (i < 2);
+    }
+    v[3] = *s == '-' || *s == '+' ? strtoul(s + 1, NULL, 10) : 0;
+    return true;
+}
+
+bool gwsync_version_newer(const char *a, const char *b)
+{
+    unsigned long va[4], vb[4];
+    if (!version_numbers(a, va) || !version_numbers(b, vb)) {
+        return false;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (va[i] != vb[i]) {
+            return va[i] > vb[i];
+        }
+    }
+    return false;
+}
+
+// What the running gateway says its version and board are (pages 1 and 2 of its build info). False: no answer.
+static bool query_version(const gwsync_io_t *io, gwsync_report_t *r)
+{
+    if (!query_page(io, 1, &r->running, &r->junk, 1)) {
+        return false;
+    }
+    if (!query_page(io, 2, &r->running, &r->junk, 1)) {
+        r->running.version[22] = '\0';
+    }
+    return true;
+}
+
 gwsync_result_t gwsync_run(const gwsync_io_t *io, uint32_t image_len, sbl_t *sbl, uint8_t *page, gwsync_report_t *r)
 {
     char want[17];
@@ -461,11 +507,7 @@ gwsync_result_t gwsync_run(const gwsync_io_t *io, uint32_t image_len, sbl_t *sbl
     if (!carried_stock && r->answered && !memcmp(r->running.id, r->carried.id, sizeof r->carried.id)) {
         // the same code (the image ID leaves the version string out): nothing to flash. What it reports is its own
         // build's version (pages 1-2), which can differ from the carried one's (#55): the carried one's if it does not say
-        if (query_page(io, 1, &r->running, &r->junk, 1)) {
-            if (!query_page(io, 2, &r->running, &r->junk, 1)) {
-                r->running.version[22] = '\0';
-            }
-        } else {
+        if (!query_version(io, r)) {
             memcpy(r->running.board, r->carried.board, sizeof r->running.board);
             memcpy(r->running.version, r->carried.version, sizeof r->running.version);
         }
@@ -477,6 +519,16 @@ gwsync_result_t gwsync_run(const gwsync_io_t *io, uint32_t image_len, sbl_t *sbl
             snprintf(r->msg, sizeof r->msg, "runs the carried gateway %s (%s)", r->carried.version, want);
         }
         return done(io, r, GWSYNC_SAME, false);
+    }
+
+    // A newer gateway stays (#31): someone put it there, the server's update for one. Only our own build says its
+    // version, and an explicit flash (POST /contact/flash) still puts any image on.
+    if (!carried_stock && r->answered && strcmp(r->running.app, "gateway") == 0 && query_version(io, r) &&
+        gwsync_version_newer(r->running.version, r->carried.version)) {
+        query_mac(io, r->mac, &r->junk);
+        snprintf(r->msg, sizeof r->msg, "runs %s, newer than the carried gateway %s: left alone", r->running.version,
+                 r->carried.version);
+        return done(io, r, GWSYNC_NEWER, false);
     }
 
     // the debug port first (#81): it does not depend on the contact's firmware or on a bootloader backdoor
