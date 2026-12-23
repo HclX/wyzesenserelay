@@ -68,5 +68,7 @@ Tick with the date and the evidence; remove what gets done.
 - `TASK-01` relays: the fallback access point closes as soon as Wi-Fi is back (watch it from a phone); with a
   password set, every changing endpoint answers 401 without it, on ESP-IDF and ESP8266, and `GET /setup` shows no
   secrets.
+- #33 NV import: on a spare gateway with a test PAN, pull `T` or the supply in the middle of an import: the answer says
+  that the old table is back (or that it is not, and `/contact/nv?old=1` returns it); the import then works again.
 - `TASK-02` outage buffer: 5 magnet events with wyzesense2mqtt-rs stopped, 2 more while it replays: all 7 arrive in
   order. A cold-booted relay's buffered alarm (1970 clock) gets the current time after `0x5333`.

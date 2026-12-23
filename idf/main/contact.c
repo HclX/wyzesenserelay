@@ -983,6 +983,22 @@ bool contact_nv_export(char *json_out, size_t json_cap, char *msg, size_t msg_ca
     return true;
 }
 
+static gwnv_old_t nv_old;  // under contact_uart_take()
+
+bool contact_nv_old(char *json_out, size_t json_cap, char *msg, size_t msg_cap)
+{
+    if (!contact_uart_take(5000)) {
+        snprintf(msg, msg_cap, "the UART is busy");
+        return false;
+    }
+    bool ok = nv_old.valid && gwnv_format_json(&nv_old.doc, json_out, json_cap);
+    contact_uart_give();
+    if (!ok) {
+        snprintf(msg, msg_cap, "no import since the relay started");
+    }
+    return ok;
+}
+
 bool contact_nv_import(const gwnv_doc_t *doc, char *msg, size_t msg_cap)
 {
     gwnv_io_t io = {sbl_write, sbl_read, sbl_flush, NULL};
@@ -990,12 +1006,15 @@ bool contact_nv_import(const gwnv_doc_t *doc, char *msg, size_t msg_cap)
         snprintf(msg, msg_cap, "the UART is busy");
         return false;
     }
-    bool ok = gwnv_import(&io, doc, msg, msg_cap);
+    gwnv_result_t r = gwnv_import(&io, doc, &nv_old, msg, msg_cap);
     contact_uart_flush_input();
     contact_uart_give();
-    if (ok) {
+    if (r != GWNV_IMPORTED) {
+        size_t n = strlen(msg);
+        snprintf(msg + n, msg_cap - n, "%s", gwnv_result_note(r));
+    } else {
         snprintf(msg, msg_cap, "imported network %04X/%04X and %u sensors", doc->pan, doc->short_addr,
                  (unsigned)doc->n_sensors);
     }
-    return ok;
+    return r == GWNV_IMPORTED;
 }

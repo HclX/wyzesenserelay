@@ -6,10 +6,12 @@
 
 #include "host_proto.h"
 
-#define TRIES     3
-#define WAIT_MS   200
-#define WAITS     3
-#define BYTES_MAX 256
+#define TRIES         3  // of one request
+#define WAIT_MS       200
+#define WAITS         3
+#define BYTES_MAX     256
+#define IMPORT_TRIES  2  // of a whole table
+#define RESTORE_TRIES 3
 
 static bool fail(char *err, size_t cap, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 
@@ -200,6 +202,18 @@ static bool j_uint(jcur_t *c, uint32_t *out)
     return true;
 }
 
+static bool j_bool(jcur_t *c, bool *out)
+{
+    j_ws(c);
+    size_t left = (size_t)(c->end - c->p);
+    *out = left >= 4 && !memcmp(c->p, "true", 4);
+    if (!*out && (left < 5 || memcmp(c->p, "false", 5) != 0)) {
+        return false;
+    }
+    c->p += *out ? 4 : 5;
+    return true;
+}
+
 static bool j_skip(jcur_t *c, int depth)
 {
     if (depth > 8) {
@@ -343,6 +357,10 @@ static bool parse_sensor_obj(jcur_t *c, size_t idx, gwnv_sensor_t *s)
                 }
                 s->type = (uint8_t)u;
             }
+        } else if (!strcmp(key, "secure")) {
+            if (!j_bool(c, &s->secure)) {
+                return false;
+            }
         } else if (!j_skip(c, 2)) {
             return false;
         }
@@ -446,14 +464,12 @@ size_t gwnv_format_json(const gwnv_doc_t *doc, char *out, size_t cap)
     size_t n = (size_t)head;
     for (size_t i = 0; i < doc->n_sensors; i++) {
         const gwnv_sensor_t *s = &doc->sensors[i];
-        int k;
+        char type[16] = "";
         if (s->type) {
-            k = snprintf(out + n, cap - n, "%s{\"sub\":%u,\"mac\":\"%.8s\",\"short\":\"%04X\",\"type\":\"%02X\"}",
-                         i ? "," : "", s->sub, s->mac, s->short_addr, s->type);
-        } else {
-            k = snprintf(out + n, cap - n, "%s{\"sub\":%u,\"mac\":\"%.8s\",\"short\":\"%04X\"}", i ? "," : "", s->sub,
-                         s->mac, s->short_addr);
+            snprintf(type, sizeof type, ",\"type\":\"%02X\"", s->type);
         }
+        int k = snprintf(out + n, cap - n, "%s{\"sub\":%u,\"mac\":\"%.8s\",\"short\":\"%04X\"%s%s}", i ? "," : "",
+                         s->sub, s->mac, s->short_addr, type, s->secure ? ",\"secure\":true" : "");
         if (k <= 0 || n + (size_t)k >= cap) {
             return 0;
         }
@@ -522,58 +538,121 @@ static bool ows_exchange(const gwnv_io_t *io, uint8_t sub_id, const uint8_t *req
     return false;
 }
 
-bool gwnv_export(const gwnv_io_t *io, gwnv_doc_t *out, char *err, size_t err_cap)
+static bool read_network(const gwnv_io_t *io, uint16_t *pan, uint16_t *short_addr, uint64_t *ext)
 {
     uint8_t rsp[24];
     size_t n = 0;
-    memset(out, 0, sizeof *out);
     if (!ows_exchange(io, OWS_SUB_NETWORK, NULL, 0, rsp, sizeof rsp, &n) || n != 13 || rsp[0] != 0x00) {
-        return fail(err, err_cap, "gateway did not answer OWS_SUB_NETWORK");
+        return false;
     }
-    out->pan = (uint16_t)(rsp[1] | rsp[2] << 8);
-    out->short_addr = (uint16_t)(rsp[3] | rsp[4] << 8);
-    out->ext = 0;
+    *pan = (uint16_t)(rsp[1] | rsp[2] << 8);
+    *short_addr = (uint16_t)(rsp[3] | rsp[4] << 8);
+    *ext = 0;
     for (int i = 7; i >= 0; i--) {
-        out->ext = out->ext << 8 | rsp[5 + i];
-    }
-    uint8_t ask0[2] = {OWS_NV_GET_SENSOR, 0};
-    if (!ows_exchange(io, OWS_SUB_NV_IMPORT, ask0, sizeof ask0, rsp, sizeof rsp, &n) || n < 4) {
-        return fail(err, err_cap, "gateway did not answer OWS_NV_GET_SENSOR");
-    }
-    uint8_t count = rsp[2];
-    if (count > GWNV_MAX_SENSORS) {
-        count = GWNV_MAX_SENSORS;
-    }
-    for (uint8_t idx = 0; idx < count; idx++) {
-        if (idx > 0) {
-            uint8_t ask[2] = {OWS_NV_GET_SENSOR, idx};
-            if (!ows_exchange(io, OWS_SUB_NV_IMPORT, ask, sizeof ask, rsp, sizeof rsp, &n)) {
-                return fail(err, err_cap, "failed reading sensor %u", idx);
-            }
-        }
-        if (n != 17 || rsp[1] != 0x00 || rsp[3] != idx) {
-            return fail(err, err_cap, "malformed sensor reply at index %u", idx);
-        }
-        gwnv_sensor_t *s = &out->sensors[out->n_sensors++];
-        s->sub = (uint16_t)(rsp[4] | rsp[5] << 8);
-        memcpy(s->mac, rsp + 6, 8);
-        s->mac[8] = 0;
-        s->short_addr = (uint16_t)(rsp[14] | rsp[15] << 8);
-        s->type = rsp[16];
+        *ext = *ext << 8 | rsp[5 + i];
     }
     return true;
 }
 
-bool gwnv_import(const gwnv_io_t *io, const gwnv_doc_t *doc, char *err, size_t err_cap)
+// Reads the sensor at this index, and the number of sensors; *s is all zero if there is none at this index
+static bool read_sensor(const gwnv_io_t *io, uint8_t idx, gwnv_sensor_t *s, uint8_t *count)
 {
-    if (!validate_doc((gwnv_doc_t *)(uintptr_t)doc, err, err_cap)) {
+    uint8_t ask[3] = {OWS_NV_GET_SENSOR, idx, 1}, rsp[24];  // 1: with the flags
+    size_t n = 0;
+    memset(s, 0, sizeof *s);
+    for (size_t len = 3; len >= 2; len--) {
+        if (!ows_exchange(io, OWS_SUB_NV_IMPORT, ask, len, rsp, sizeof rsp, &n) || n < 4) {
+            return false;
+        }
+        *count = rsp[2];
+        if (idx >= *count) {
+            return true;
+        }
+        if (rsp[1] == 0x00) {
+            break;  // a gateway older than v0.2.15 refuses to be asked for the flags: ask without
+        }
+    }
+    if (n < 17 || rsp[1] != 0x00 || rsp[3] != idx) {
         return false;
     }
+    s->sub = (uint16_t)(rsp[4] | rsp[5] << 8);
+    memcpy(s->mac, rsp + 6, 8);
+    s->short_addr = (uint16_t)(rsp[14] | rsp[15] << 8);
+    s->type = rsp[16];
+    s->secure = n > 17 && (rsp[17] & OWS_NV_SENSOR_SECURE);
+    return true;
+}
+
+bool gwnv_export(const gwnv_io_t *io, gwnv_doc_t *out, char *err, size_t err_cap)
+{
+    memset(out, 0, sizeof *out);
+    if (!read_network(io, &out->pan, &out->short_addr, &out->ext)) {
+        return fail(err, err_cap, "gateway did not answer OWS_SUB_NETWORK");
+    }
+    for (uint8_t idx = 0;; idx++) {
+        gwnv_sensor_t s;
+        uint8_t count = 0;
+        if (!read_sensor(io, idx, &s, &count)) {
+            return fail(err, err_cap, "failed reading sensor %u", idx);
+        }
+        if (idx >= count) {
+            return true;
+        }
+        if (idx == GWNV_MAX_SENSORS) {
+            return fail(err, err_cap, "the gateway has %u sensors, more than %u", count, GWNV_MAX_SENSORS);
+        }
+        out->sensors[out->n_sensors++] = s;
+    }
+}
+
+static bool nv_write(const gwnv_io_t *io, const uint8_t *req, size_t len, const char *what, char *err, size_t err_cap)
+{
     uint8_t rsp[8];
     size_t n = 0;
+    if (!ows_exchange(io, OWS_SUB_NV_IMPORT, req, len, rsp, sizeof rsp, &n) || n < 2) {
+        return fail(err, err_cap, "gateway did not answer %s", what);
+    }
+    return rsp[1] == 0x00 || fail(err, err_cap, "gateway refused %s (status 0x%02X)", what, rsp[1]);
+}
+
+// Whether the gateway has exactly this table (it sorts the sensors its own way)
+static bool compare_table(const gwnv_io_t *io, const gwnv_doc_t *doc, char *err, size_t err_cap)
+{
+    uint16_t pan, short_addr;
+    uint64_t ext;
+    if (!read_network(io, &pan, &short_addr, &ext)) {
+        return fail(err, err_cap, "gateway did not answer OWS_SUB_NETWORK");
+    }
+    if (pan != doc->pan || short_addr != doc->short_addr || ext != doc->ext) {
+        return fail(err, err_cap, "the gateway did not keep the network");
+    }
+    for (uint8_t idx = 0; idx < doc->n_sensors || idx == 0; idx++) {
+        gwnv_sensor_t s;
+        uint8_t count = 0;
+        if (!read_sensor(io, idx, &s, &count)) {
+            return fail(err, err_cap, "failed reading back sensor %u", idx);
+        }
+        if (count != doc->n_sensors) {
+            return fail(err, err_cap, "the gateway has %u sensors, not %u", count, (unsigned)doc->n_sensors);
+        }
+        bool found = idx >= count;
+        for (size_t i = 0; i < doc->n_sensors && !found; i++) {
+            const gwnv_sensor_t *d = &doc->sensors[i];
+            found = !memcmp(d->mac, s.mac, 8) && d->sub == s.sub && d->short_addr == s.short_addr &&
+                    d->type == s.type && d->secure == s.secure;
+        }
+        if (!found) {
+            return fail(err, err_cap, "the gateway did not keep sensor %.8s as given", s.mac);
+        }
+    }
+    return true;
+}
+
+static bool write_table(const gwnv_io_t *io, const gwnv_doc_t *doc, char *err, size_t err_cap)
+{
     uint8_t clr[1] = {OWS_NV_CLEAR};
-    if (!ows_exchange(io, OWS_SUB_NV_IMPORT, clr, sizeof clr, rsp, sizeof rsp, &n) || n < 2 || rsp[1] != 0x00) {
-        return fail(err, err_cap, "gateway refused OWS_NV_CLEAR");
+    if (!nv_write(io, clr, sizeof clr, "OWS_NV_CLEAR", err, err_cap)) {
+        return false;
     }
     uint8_t net[13];
     net[0] = OWS_NV_SET_NET;
@@ -584,12 +663,13 @@ bool gwnv_import(const gwnv_io_t *io, const gwnv_doc_t *doc, char *err, size_t e
     for (int i = 0; i < 8; i++) {
         net[5 + i] = (uint8_t)(doc->ext >> (8 * i));
     }
-    if (!ows_exchange(io, OWS_SUB_NV_IMPORT, net, sizeof net, rsp, sizeof rsp, &n) || n < 2 || rsp[1] != 0x00) {
-        return fail(err, err_cap, "gateway refused OWS_NV_SET_NET (status 0x%02X)", n >= 2 ? rsp[1] : 0xFFu);
+    if (!nv_write(io, net, sizeof net, "OWS_NV_SET_NET", err, err_cap)) {
+        return false;
     }
     for (size_t i = 0; i < doc->n_sensors; i++) {
         const gwnv_sensor_t *s = &doc->sensors[i];
-        uint8_t add[14];
+        uint8_t add[15];
+        char what[24];
         add[0] = OWS_NV_ADD_SENSOR;
         memcpy(add + 1, s->mac, 8);
         add[9] = (uint8_t)s->short_addr;
@@ -597,9 +677,59 @@ bool gwnv_import(const gwnv_io_t *io, const gwnv_doc_t *doc, char *err, size_t e
         add[11] = s->type;
         add[12] = (uint8_t)s->sub;
         add[13] = (uint8_t)(s->sub >> 8);
-        if (!ows_exchange(io, OWS_SUB_NV_IMPORT, add, sizeof add, rsp, sizeof rsp, &n) || n < 2 || rsp[1] != 0x00) {
-            return fail(err, err_cap, "gateway refused sensor %.8s (status 0x%02X)", s->mac, n >= 2 ? rsp[1] : 0xFFu);
+        add[14] = OWS_NV_SENSOR_SECURE;
+        snprintf(what, sizeof what, "%ssensor %.8s", s->secure ? "secured " : "", s->mac);
+        // the flags only if there are any: a gateway older than v0.2.15 refuses them
+        if (!nv_write(io, add, s->secure ? 15 : 14, what, err, err_cap)) {
+            return false;
         }
     }
-    return true;
+    return compare_table(io, doc, err, err_cap);
+}
+
+static bool write_table_tries(const gwnv_io_t *io, const gwnv_doc_t *doc, int tries, char *err, size_t err_cap)
+{
+    while (tries--) {
+        if (write_table(io, doc, err, err_cap)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *gwnv_result_note(gwnv_result_t r)
+{
+    switch (r) {
+        case GWNV_UNCHANGED:
+            return "; nothing was changed";
+        case GWNV_RESTORED:
+            return "; the old table is back";
+        case GWNV_INCOMPLETE:
+            return "; writing the old table back failed too: save it with GET /contact/nv?old=1 (kept until the relay "
+                   "restarts) and import it";
+        default:
+            return "";
+    }
+}
+
+gwnv_result_t gwnv_import(const gwnv_io_t *io, const gwnv_doc_t *doc, gwnv_old_t *old, char *err, size_t err_cap)
+{
+    if (!validate_doc((gwnv_doc_t *)(uintptr_t)doc, err, err_cap)) {
+        return GWNV_UNCHANGED;
+    }
+    if (!old->incomplete) {
+        old->valid = gwnv_export(io, &old->doc, err, err_cap);
+        if (!old->valid) {
+            return GWNV_UNCHANGED;
+        }
+    }
+    old->incomplete = false;
+    if (write_table_tries(io, doc, IMPORT_TRIES, err, err_cap)) {
+        return GWNV_IMPORTED;
+    }
+    if (write_table_tries(io, &old->doc, RESTORE_TRIES, NULL, 0)) {
+        return GWNV_RESTORED;
+    }
+    old->incomplete = true;
+    return GWNV_INCOMPLETE;
 }

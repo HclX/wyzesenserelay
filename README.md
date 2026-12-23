@@ -174,7 +174,8 @@ curl http://<ip>/api/status                                                # JSO
 curl -u admin:<pass> -X POST http://<ip>/contact/reset                     # Reset contact board
 curl -u admin:<pass> -X POST 'http://<ip>/contact/gwsync?skip=1'           # Pause startup sync (skip=0 resumes)
 curl -u admin:<pass> http://<ip>/contact/nv > nv.json                      # Export paired sensors & network NV
-curl -u admin:<pass> --data-binary @nv.json http://<ip>/contact/nv         # Import NV without re-pairing
+curl -u admin:<pass> --data-binary @nv.json http://<ip>/contact/nv         # Import NV without re-pairing (puts the old table back if it fails)
+curl -u admin:<pass> 'http://<ip>/contact/nv?old=1' > old.json             # The table from before the last import
 curl -u admin:<pass> -F image=@FLASH.bin http://<ip>/contact/stock         # Store Stock Wyze v1.8 dump
 curl -u admin:<pass> -F image=@ows_relay.bin http://<ip>/ota               # OTA update relay firmware
 ```

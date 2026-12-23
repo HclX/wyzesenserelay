@@ -61,11 +61,15 @@ enum {
 };
 
 enum {
-    OWS_NV_CLEAR = 0x01,       // [0x01] -> [0x06, 0x01, status]
-    OWS_NV_SET_NET = 0x02,     // [0x02, pan_le16(2), short_le16(2), ext_le64(8)] -> [0x06, 0x02, status]
-    OWS_NV_ADD_SENSOR = 0x03,  // [0x03, mac(8), short_le16(2), type(1)[, sub_le16(2)]] -> [0x06, 0x03, status, count]
-    OWS_NV_GET_SENSOR = 0x04,  // [0x04, index(1)] -> [0x06, 0x04, status, count, index, sub_le16, mac(8), short, type]
+    OWS_NV_CLEAR = 0x01,    // [0x01] -> [0x06, 0x01, status]
+    OWS_NV_SET_NET = 0x02,  // [0x02, pan_le16(2), short_le16(2), ext_le64(8)] -> [0x06, 0x02, status]
+    OWS_NV_ADD_SENSOR =
+        0x03,  // [0x03, mac(8), short_le16(2), type(1)[, sub_le16(2)][, flags(1)]] -> [0x06, 0x03, status, count]
+    OWS_NV_GET_SENSOR =
+        0x04,  // [0x04, index(1)[, 1]] -> [0x06, 0x04, status, count, index, sub_le16, mac(8), short, type[, flags]]
 };
+
+enum { OWS_NV_SENSOR_SECURE = 0x01 };  // ADD_SENSOR / GET_SENSOR flags: the sensor's link is secured (#28)
 
 #define OWS_MAX_PAYLOAD       56  // CH554 single-report USB-HID limit: 63 protocol bytes - 7 framing bytes
 #define OWS_BUILD_INFO_P0_LEN 53  // [0x02, header(8), id(8), product(24), app(12)]

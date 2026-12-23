@@ -54,6 +54,8 @@ size_t contact_gwsync_steps(char *out, size_t cap);
 // Runtime NV export / zero-ladder migration over the contact's UART (OWS_SUB_NETWORK + OWS_SUB_NV_IMPORT, TASK-14).
 bool contact_nv_export(char *json_out, size_t json_cap, char *msg, size_t msg_cap);
 bool contact_nv_import(const gwnv_doc_t *doc, char *msg, size_t msg_cap);
+// The gateway's table from before the last import since the start; false if there is none
+bool contact_nv_old(char *json_out, size_t json_cap, char *msg, size_t msg_cap);
 
 // Bring-up: one page 0-30 through the debug port (page 31 never); 1 written, -1 failed (err). mac: the CCFG MAC.
 int contact_cjtag_page(uint32_t page, const uint8_t *data, char *mac, char *err, size_t cap);
