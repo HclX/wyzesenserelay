@@ -118,7 +118,7 @@ static void js(char *out, size_t cap, const char *s)
 static esp_err_t api_status(httpd_req_t *req)
 {
     static const char *states[] = {"down", "handshake", "connected"};
-    static const char *results[] = {"same", "updated", "failed", "refused"};
+    static const char *results[] = {"same", "updated", "failed", "refused", "newer"};
     char *body = malloc(6144);
     if (!body) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");

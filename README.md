@@ -9,7 +9,7 @@ Instead of plugging a Wyze Sense USB dongle into your server, a WyzeSense Relay 
 - **Direct Wi-Fi bridge:** The ESP talks to the CC1310 radio over UART (`115200 8N1`) and relays host frames over WebSocket (`/ws/bridge`) to `wyzesense2mqtt-rs`.
 - **Multi-relay coverage:** Run as many relays as you need (each with its own MAC), placed wherever sensors need better RF range.
 - **Outage buffering:** If Wi-Fi or `wyzesense2mqtt-rs` goes down, up to 32 sensor alarms are buffered in RAM and replayed in order once the link returns.
-- **Automatic contact firmware sync:** Each relay carries the OpenWyzeSense gateway firmware (`gateway-contact-v1-app.bin`) and updates its contact board automatically at boot when needed — or you can upload a **Stock Wyze v1.8** dongle dump into a dedicated flash partition and run stock firmware instead.
+- **Automatic contact firmware sync:** Each relay carries the OpenWyzeSense gateway firmware (`gateway-contact-v1-app.bin`) and updates its contact board automatically at boot when needed (never to an older version) — or you can upload a **Stock Wyze v1.8** dongle dump into a dedicated flash partition and run stock firmware instead.
 - **Built-in Provisioning Station (ESP32 / ESP32-S3):** Switch a relay temporarily into **Provisioning station** mode to back up and flash other Wyze Sense v1 sensors using two hand-held probes.
 
 ---

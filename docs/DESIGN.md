@@ -54,10 +54,11 @@ flowchart TD
 
 ### 2. Contact Sync & Bootloader (`contact/`)
 
-- **Startup sync (`gwsync.c`):** Unless `skip_gwsync` is set (`POST /contact/gwsync?skip=1`), queries the contact's build info (`0x53F0` sub-ID `0x02` `OWS_SUB_BUILD_INFO`) and MAC (`0x4304`) before starting the relay. If the image ID differs or the contact does not answer:
+- **Startup sync (`gwsync.c`):** Unless `skip_gwsync` is set (`POST /contact/gwsync?skip=1`), queries the contact's build info (`0x53F0` sub-ID `0x02` `OWS_SUB_BUILD_INFO`) and MAC (`0x4304`) before starting the relay. A gateway whose version is newer than the carried image stays (result `newer`): an update from wyzesense2mqtt-rs survives the next start, also with the sync on. If the image ID differs otherwise, or the contact does not answer:
   1. In `auto` (default) or `cjtag` mode, attempts 2-pin cJTAG (`M`/`C`) flash first.
   2. Falls back to ROM serial bootloader (`sbl.c` `sbl_stream_*` page-by-page streaming, zero 120 KB RAM buffer): tries 4-wire software SBL (`0x53F0` sub-ID `0x05` `OWS_SUB_ENTER_SBL`) first, then hardware `R` (DIO1 backdoor `0xC5FE01C5`) + `S` / power-cycle entry.
 - **Image IDs:** Computed from code hash (`tools/image_id.py`), so relay OTA updates that do not change `gateway-contact-v1-app.bin` skip reflashing the CC1310.
+- **Carried image:** openwyzesense's released `gateway-contact-v1`. `tools/update_gateway.py` takes the latest release (SHA-256 from its `manifest.json`); run it before a relay release. CI warns when a newer one is out.
 - **Live NV (`gwnv.c`):** Zero-ladder NV JSON export/import over `0x53F0` sub-IDs `0x04` / `0x06`.
 - **Non-blocking buffered UART reads (`contact_uart_read()`):** Waits up to `timeout_ms` for the first byte, then drains whatever is queued in the hardware FIFO (`uart_get_buffered_data_len()`) with timeout `0`, keeping full-image SBL flashes around `~8.4 s` on ESP32.
 

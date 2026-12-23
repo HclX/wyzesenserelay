@@ -37,6 +37,11 @@ jobs:
       - name: Python and SBL/gwsync tests
         run: uv run pytest -q
 
+      - name: Is the carried gateway the latest release (warns only)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: uv run tools/update_gateway.py --check
+
   esp32:
     runs-on: ubuntu-24.04
     container: espressif/idf:v5.5.6
