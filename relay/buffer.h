@@ -53,6 +53,8 @@ typedef struct {
     buffer_alarm_t queue[BUFFER_ALARMS];  // oldest first; the ones sent come before the ones not sent
     unsigned count;
     uint32_t connects_seen, open_since_ms, next_replay_ms, now_ms;
+    uint32_t last_app_rx_ms;  // when the last complete host packet arrived from the server (not WS ping/pong)
+    bool has_app_rx;
     uint8_t up_pending[HOST_MAX_PACKET * 2];  // gateway bytes held until we know whether the packet is an alarm
     size_t up_len;
     uint8_t down_pending[HOST_MAX_PACKET * 2];  // server bytes not yet passed on (a packet in progress)

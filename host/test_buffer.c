@@ -269,6 +269,70 @@ static void resends_and_late_acks(void)
     CHECK(buf.count == 0 && f.uart_len == 3 * ackn);
 }
 
+// WS ping/pong frames update relay->last_rx_ms, but must NOT expire un-ACKed alarms (#32); only a real host packet does
+static void ws_ping_pong_does_not_drop_alarm(void)
+{
+    relay_t r;
+    uint8_t a[80], other[16], ping[2] = {0x89, 0x00}, pong[2] = {0x8A, 0x00};
+    size_t an = alarm(a, 7), tn = host_build(other, HOST_TIME_SYNC, (const uint8_t *)"\0\0\0\0\0\0\0\1", 8, false);
+    uint32_t now = 10000;
+    start(&r, 0);
+    buffer_from_gateway(&buf, a, an, now);
+    CHECK(buf.count == 1 && f.uart_len == 0);
+
+    // ping and pong well past BUFFER_ACK_TIMEOUT: relay ACKs gateway locally, but keeps alarm for resend
+    relay_on_tcp(&r, ping, sizeof ping, now + BUFFER_ACK_TIMEOUT + 500);
+    buffer_tick(&buf, now + BUFFER_ACK_TIMEOUT + 500);
+    CHECK(buf.count == 1 && buf.queue[0].sent && !buf.queue[0].server_acked);
+    relay_on_tcp(&r, pong, sizeof pong, now + BUFFER_ACK_TIMEOUT + 1000);
+    buffer_tick(&buf, now + BUFFER_ACK_TIMEOUT + 1000);
+    CHECK(buf.count == 1);
+
+    // a real host packet from the server well after sent_ms does expire the un-ACKed alarm
+    server_says(&r, other, tn, now + BUFFER_ACK_TIMEOUT + 1500);
+    buffer_tick(&buf, now + BUFFER_ACK_TIMEOUT + 1500);
+    CHECK(buf.count == 0);
+
+    // after reconnect, stale last_app_rx_ms from the old connection must not expire a new alarm
+    relay_on_tcp_closed(&r, now + BUFFER_ACK_TIMEOUT + 1600);
+    buffer_tick(&buf, now + BUFFER_ACK_TIMEOUT + 1600);
+    CHECK(!buf.has_app_rx);
+}
+
+// Link closes during a gateway resend (relay_on_uart fails): unsend() ACKs the queued entry once, and keep() must not
+// send a second local ACK for that same entry in the same call
+static void no_double_ack_on_link_close_during_resend(void)
+{
+    relay_t r;
+    uint8_t a[80], ack[16], pad[16];
+    size_t an = alarm(a, 9), ackn = host_build_ack(ack, HOST_ALARM, false);
+    size_t pn = host_build(pad, 0x4305, (const uint8_t *)"77AA5511", 8, true);
+    uint32_t now = 20000;
+    start(&r, 0);
+    buffer_from_gateway(&buf, a, an, now);
+    CHECK(buf.count == 1 && f.uart_len == 0 && !buf.queue[0].gw_acked);
+
+    // fast path: socket write fails on gateway resend
+    f.up = false;
+    buffer_from_gateway(&buf, a, an, now + 100);
+    CHECK(r.state != RELAY_OPEN && buf.count == 1 && waiting() == 1 && buf.queue[0].gw_acked);
+    CHECK(f.uart_len == ackn && !memcmp(f.uart, ack, ackn));
+
+    // slow/per-byte path (translate_sync forces per-byte; non-alarm packet closes link before resend): also one ACK
+    start(&r, 0);
+    buf.translate_sync = true;
+    buffer_from_gateway(&buf, a, an, now);
+    CHECK(buf.count == 1 && f.uart_len == 0);
+    uint8_t combo[128];
+    memcpy(combo, pad, pn);
+    memcpy(combo + pn, a, an);
+    f.up = false;
+    buffer_from_gateway(&buf, combo, pn + an, now + 100);
+    CHECK(r.state != RELAY_OPEN && buf.count == 1 && waiting() == 1 && buf.queue[0].gw_acked);
+    CHECK(f.uart_len == ackn && !memcmp(f.uart, ack, ackn));
+    buf.translate_sync = false;
+}
+
 int main(void)
 {
     relay_t r;
@@ -395,6 +459,8 @@ int main(void)
     dead_link();
     dead_during_replay();
     resends_and_late_acks();
+    ws_ping_pong_does_not_drop_alarm();
+    no_double_ack_on_link_close_during_resend();
 
     // cold-boot 1970 timestamps rebased on 0x5333 time sync; post-2020 timestamps untouched; checksums valid
     buffer_init(&buf, &r, real_uart, NULL);
