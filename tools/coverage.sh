@@ -54,6 +54,11 @@ llvm-profdata merge -sparse "${profraws[@]}" -o "$PROFDATA"
 
 bins=(
     "$BUILD/test_relay"
+    "$BUILD/test_cjtag"
+    "$BUILD/test_sblprobe"
+    "$BUILD/test_stock_image"
+    "$BUILD/test_rig"
+    "$BUILD/test_json_form"
     "$BUILD/test_gwnv"
     "$BUILD/test_buffer"
     "$BUILD/test_multipart"
@@ -73,7 +78,8 @@ ignore_re='.*(/tests/|/host/test_).*'
 
 echo ""
 echo "=== C Coverage (llvm-cov, excluding test_*.c) ==="
-llvm-cov report "${obj_args[@]}" "-instr-profile=$PROFDATA" "-ignore-filename-regex=$ignore_re"
+llvm-cov report "${obj_args[@]}" "-instr-profile=$PROFDATA" "-ignore-filename-regex=$ignore_re" |
+    tee "$BUILD/c_report.txt"
 llvm-cov export --summary-only "${obj_args[@]}" "-instr-profile=$PROFDATA" "-ignore-filename-regex=$ignore_re" \
     > "$BUILD/c_summary.json"
 llvm-cov show "${obj_args[@]}" "-instr-profile=$PROFDATA" "-ignore-filename-regex=$ignore_re" \

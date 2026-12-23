@@ -9,10 +9,10 @@ Broken out from [`HclX/openwyzesense`](https://github.com/HclX/openwyzesense) (`
 - `common/`: Shared host protocol framing (`host_proto.c`, `host_proto.h`) and OWS build info block header (`build_info.h`).
 - `relay/`: Portable C11 UART <-> WebSocket frame relay, ring buffer, SHA-1, Base64, and RFC 6455 client handshake.
 - `contact/`: Portable C11 CC1310 2-pin cJTAG IEEE 1149.7 OSCAN1 flash programmer (`cjtag.c`), ROM serial bootloader client (`sbl.c`), boot-time gateway image sync (`gwsync.c`), dedicated stock gateway partition packer/verifier (`stock_image.c`), and `nv.json` live export/import (`gwnv.c`).
-- `web/`: Portable C11 HTTP Basic/Bearer auth, streaming multipart parser, mDNS responder, and single-file Setup UI (`web/index.html`).
+- `web/`: Portable C11 HTTP Basic/Bearer auth, streaming multipart parser, form fields (`form.c`), JSON strings (`json.c`), mDNS responder, and single-file Setup UI (`web/index.html`).
 - `station/`: Portable C11 parts of the provisioning station (`idf/main/cjtag_task.c`): the history of backed-up sensors, its JSON and import (`history.c`), and the store of 64 dumps with their common page pool (`dump_store.c`).
 - `rig/`: Portable C11 contact test-rig signal controller (reed, button, tamper, LED sense).
-- `host/`: Native Linux unit tests (`test_relay`, `test_cjtag`, `test_sblprobe`, `test_gwnv`, `test_stock_image`, `test_buffer`, `test_multipart`, `test_http_auth`, `test_mdns`, `test_rig`, `test_history`, `test_dump_store`) and host CLIs (`ows-relay`, `ows-sbl`, `ows-gwsync`).
+- `host/`: Native Linux unit tests (`test_relay`, `test_cjtag`, `test_sblprobe`, `test_gwnv`, `test_stock_image`, `test_buffer`, `test_multipart`, `test_http_auth`, `test_mdns`, `test_json_form`, `test_rig`, `test_history`, `test_dump_store`) and host CLIs (`ows-relay`, `ows-sbl`, `ows-gwsync`).
 - `idf/`: ESP-IDF firmware (`esp32s3` and classic `esp32`).
 - `esp8266/`: PlatformIO Arduino firmware (`d1_mini` / NodeMCU ESP8266).
 - `firmware/`: Embedded CC1310 gateway firmware image (`gateway-contact-v1-app.bin`).
@@ -27,7 +27,8 @@ cmake --preset host
 cmake --build --preset host
 ctest --preset host
 
-# Run Python SBL and gateway sync tests
+# Run the Python tests: SBL, gateway sync, and the web page in a real browser (tests/test_page.py: needs Google
+# Chrome, skipped without it except in CI)
 uv run pytest
 
 # Run all formatters and static checks (clang-format, clang-tidy, ruff, shfmt, shellcheck)

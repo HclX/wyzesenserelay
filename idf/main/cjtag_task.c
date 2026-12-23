@@ -19,6 +19,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "history.h"
+#include "json.h"
 #include "mbedtls/sha256.h"
 #include "nvs.h"
 #include "pins.h"
@@ -175,24 +176,6 @@ static uint32_t active_bl_config;
 static uint64_t active_ieee_mac;
 static sensor_health_t active_health;
 static char status_msg[256] = "Ready — select One-Shot Provision, or toggle Bench Power.";
-
-static void json_str(char *out, size_t cap, const char *s)
-{
-    size_t n = 0;
-    out[n++] = '"';
-    for (; *s && n + 8 < cap; s++) {
-        if (*s == '"' || *s == '\\') {
-            out[n++] = '\\';
-            out[n++] = *s;
-        } else if ((unsigned char)*s < 0x20) {
-            n += (size_t)snprintf(out + n, cap - n, "\\u%04x", (unsigned char)*s);
-        } else {
-            out[n++] = *s;
-        }
-    }
-    out[n++] = '"';
-    out[n] = 0;
-}
 
 static uint32_t le32(const uint8_t *p)
 {
