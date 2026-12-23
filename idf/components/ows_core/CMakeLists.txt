@@ -6,7 +6,9 @@ idf_component_register(SRCS "../../../relay/relay.c" "../../../relay/sock_posix.
                             "../../../contact/cjtag.c" "../../../contact/stock_image.c"
                             "../../../web/multipart.c" "../../../web/http_auth.c"
                             "../../../web/mdns_pkt.c" "../../../rig/rig.c"
+                            "../../../station/history.c"
                        INCLUDE_DIRS "../../../relay" "../../../contact" "../../../web" "../../../rig"
+                                    "../../../station"
                                     "../../../common"
                        REQUIRES lwip)
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wall -Wextra -Werror)

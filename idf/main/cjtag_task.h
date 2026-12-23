@@ -10,9 +10,8 @@
 
 #include "cjtag.h"
 
-#define STATION_DUMP_SLOTS  64u
-#define STATION_POOL_SLOTS  288u
-#define STATION_HISTORY_MAX 128u
+#define STATION_DUMP_SLOTS 64u
+#define STATION_POOL_SLOTS 288u
 
 typedef enum {
     CJTAG_MODE_NONE = 0,
