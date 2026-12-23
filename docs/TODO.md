@@ -70,3 +70,5 @@ Tick with the date and the evidence; remove what gets done.
   secrets.
 - `TASK-02` outage buffer: 5 magnet events with wyzesense2mqtt-rs stopped, 2 more while it replays: all 7 arrive in
   order. A cold-booted relay's buffered alarm (1970 clock) gets the current time after `0x5333`.
+- #32 silent dead link: drop the server's packets in a firewall (no FIN), open and close a contact a few times within
+  the next 40 s, then let the packets through: every event arrives, in order.
