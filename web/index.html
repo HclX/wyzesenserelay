@@ -124,7 +124,9 @@ tr:last-child td{border-bottom:0}
 <button data-tab=setup>Setup</button></nav></div></header>
 <main class=wrap>
 
-<section id=status><div class=grid>
+<section id=status>
+<div id=openwarn class=warnbox hidden style="max-width:none;margin:0 0 14px"><b>No password is set.</b> Anyone on this network can change this relay and flash its contact board. Set an admin password in Setup.</div>
+<div class=grid>
 <div class=card><h2>Gateway link</h2><div class=big id=relay>–</div>
 <dl style="margin-top:10px"><dt>Bridge</dt><dd id=url>–</dd><dt>Connections</dt><dd id=connects>–</dd>
 <dt>Last event</dt><dd id=log>–</dd></dl></div>
@@ -358,7 +360,7 @@ packed <code>0x1EFA8</code> image) in the relay’s dedicated flash partition so
 <label>wyzesense2mqtt-rs bridge</label>
 <div class=urlbox><span class=urlfix>ws://</span><input type=text name=url id=seturl autocomplete=off autocapitalize=off spellcheck=false placeholder=host:8080><span class=urlfix>/ws/bridge</span></div>
 <label>Bridge token</label><input type=password name=token autocomplete=new-password>
-<label>Admin password (protects setup &amp; updates)</label><input type=password name=admin_pass autocomplete=new-password placeholder="uses bridge token if unset">
+<label>Admin password (recommended: without it, anyone on the network can change and flash this relay)</label><input type=password name=admin_pass autocomplete=new-password placeholder="uses bridge token if unset">
 </fieldset>
 <fieldset><legend>Device</legend>
 <label>Carried gateway firmware</label><select name=gw_fw id=setgwfw><option value=ows>OpenWyzeSense (custom gateway)</option><option value=stock id=optstock>Stock Wyze v1.8 (dongle gateway)</option></select>
@@ -482,7 +484,7 @@ $('gwmsg').className=!stationOnly&&(g.result=='failed'||g.result=='refused')?'ba
 setText($('queued'),s.queued+' alarms');setText($('replayed'),s.replayed);setText($('dropped'),s.dropped);
 setText($('waiting'),s.waiting);setText($('wifi'),s.ssid||'(not set)');
 setText($('rssi'),s.ip?s.rssi+' dBm':'–');setText($('up'),dur(s.uptime));
-setText($('heap'),(s.heap/1024).toFixed(1)+' KB');setText($('auth'),s.auth?'password set':'open (set in Setup)');
+setText($('heap'),(s.heap/1024).toFixed(1)+' KB');setText($('auth'),s.auth?'password set':'open (set in Setup)');$('openwarn').hidden=!!s.auth;
 setText($('build'),s.build);renderSensors(s.sensors||[]);
 document.querySelectorAll('.chip').forEach(e=>setText(e,s.chip));noteWires(s);drawWiring(s);setText($('fwhint'),s.fw_file);
 const stk=!!s.stock_stored;setText($('stkstate'),stk?'yes (verified in flash partition)':'no (upload on Update tab)');

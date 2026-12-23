@@ -153,3 +153,11 @@ bool http_auth_ok(const char *auth_hdr, const char *admin_pass, const char *toke
     }
     return false;
 }
+
+http_auth_t http_auth_strict(const char *auth_hdr, const char *admin_pass, const char *token)
+{
+    if (!http_auth_secret(admin_pass, token)) {
+        return HTTP_AUTH_NO_SECRET;
+    }
+    return http_auth_ok(auth_hdr, admin_pass, token) ? HTTP_AUTH_OK : HTTP_AUTH_WRONG;
+}
