@@ -252,31 +252,6 @@ def test_another_image_is_replaced(contact, tmp_path):
     assert out['mac'] == '777B42DF' and c.pads == ['R', 'B', 'R']  # start, bootloader, into the new image
 
 
-@pytest.mark.parametrize(
-    'running, carried, result',
-    [
-        ('v0.2.24', 'v0.2.7', 'newer'),  # the server updated it: the next start must not undo that (#31)
-        ('v0.2.24+2', 'v0.2.24', 'newer'),
-        ('v0.2.7', 'v0.2.24', 'updated'),
-        ('v0.2.24-dirty', 'v0.2.24', 'updated'),
-        ('my own', 'v0.2.24', 'updated'),
-    ],
-)
-def test_never_an_older_one(contact, tmp_path, running, carried, result):
-    a, b = image(1, version=carried), image(2, version=running)
-    flash = chip()
-    put(flash, b)
-    before = bytes(flash)
-    c, port, fifo = contact(flash)
-    code, out = run(port, fifo, a, tmp_path)
-    assert code == 0 and out['result'] == result, out
-    if result == 'newer':
-        assert bytes(flash) == before and not c.writes and c.pads == ['R']
-        assert out['running'] == running and out['mac'] == '777B42DF'
-    else:
-        assert bytes(flash[: len(a)]) == a
-
-
 def test_4wire_software_sbl_without_w_pad(contact, tmp_path):
     a, b = image(1), image(2)
     flash = chip()
@@ -506,3 +481,28 @@ def test_stock_image_replaces_our_gateway_answering_the_stock_version(contact, t
     code, out = run(port, fifo, stk, tmp_path, extra=('--cjtag', 'ok'))
     assert code == 0 and out['result'] == 'updated' and out['stock'] == 'yes', out
     assert bytes(flash[:0x1E000]) == stk[:0x1E000]
+
+
+@pytest.mark.parametrize(
+    'running, carried, result',
+    [
+        ('v0.2.24', 'v0.2.7', 'newer'),  # the server updated it: the next start must not undo that (#31)
+        ('v0.2.24+2', 'v0.2.24', 'newer'),
+        ('v0.2.7', 'v0.2.24', 'updated'),
+        ('v0.2.24-dirty', 'v0.2.24', 'updated'),
+        ('my own', 'v0.2.24', 'updated'),
+    ],
+)
+def test_never_an_older_one(contact, tmp_path, running, carried, result):
+    a, b = image(1, version=carried), image(2, version=running)
+    flash = chip()
+    put(flash, b)
+    before = bytes(flash)
+    c, port, fifo = contact(flash)
+    code, out = run(port, fifo, a, tmp_path)
+    assert code == 0 and out['result'] == result, out
+    if result == 'newer':
+        assert bytes(flash) == before and not c.writes and c.pads == ['R']
+        assert out['running'] == running and out['mac'] == '777B42DF'
+    else:
+        assert bytes(flash[: len(a)]) == a
