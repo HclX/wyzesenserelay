@@ -690,24 +690,40 @@ void contact_flash_done()
 }
 
 gwnv_doc_t nv_doc;
+gwnv_old_t nv_old;
 bool nv_multipart, nv_in_str, nv_esc, nv_overflow;
+char *nv_raw;  // GWNV_JSON_CAP bytes, only during a request
 size_t nv_len;
+
+void nv_raw_free()
+{
+    free(nv_raw);
+    nv_raw = nullptr;
+}
 
 void contact_nv_get()
 {
     if (!require_auth() || refused_busy()) {
         return;
     }
-    gwnv_io_t io = {sbl_out, sbl_in, sbl_drain, nullptr};
-    char err[128] = "";
-    bool ok = gwnv_export(&io, &nv_doc, err, sizeof err);
-    sbl_drain(nullptr);
-    if (!ok || !gwnv_format_json(&nv_doc, (char *)sbl_page, sizeof sbl_page)) {
-        server.send(500, "text/plain", String(ok ? "NV JSON buffer too small" : err) + "\n");
+    bool old = server.arg("old") == "1";
+    char err[128] = "no import since the relay started";
+    bool ok = nv_old.valid;
+    if (!old) {
+        gwnv_io_t io = {sbl_out, sbl_in, sbl_drain, nullptr};
+        ok = gwnv_export(&io, &nv_doc, err, sizeof err);
+        sbl_drain(nullptr);
+    }
+    nv_raw_free();
+    nv_raw = ok ? (char *)malloc(GWNV_JSON_CAP) : nullptr;
+    if (!nv_raw || !gwnv_format_json(old ? &nv_old.doc : &nv_doc, nv_raw, GWNV_JSON_CAP)) {
+        nv_raw_free();
+        server.send(500, "text/plain", String(ok ? "out of memory" : err) + "\n");
         return;
     }
     server.sendHeader("Content-Disposition", "attachment; filename=\"nv.json\"");
-    server.send(200, "application/json", (const char *)sbl_page);
+    server.send_P(200, "application/json", nv_raw);  // (not send(): that would copy it to a String)
+    nv_raw_free();
 }
 
 void contact_nv_upload()
@@ -718,7 +734,10 @@ void contact_nv_upload()
         upload_unauth = !auth_ok();
         upload_refused = !upload_unauth && gw_busy;
         nv_len = 0;
-        nv_in_str = nv_esc = nv_overflow = false;
+        nv_in_str = nv_esc = false;
+        nv_raw_free();
+        nv_raw = upload_unauth || upload_refused ? nullptr : (char *)malloc(GWNV_JSON_CAP);
+        nv_overflow = !upload_unauth && !upload_refused && !nv_raw;
     }
     if (upload_unauth || upload_refused || nv_overflow) {
         if (u.status == UPLOAD_FILE_ABORTED) {
@@ -732,13 +751,14 @@ void contact_nv_upload()
         for (size_t i = 0; i < u.currentSize; i++) {
             uint8_t c = u.buf[i];
             if (!nv_in_str && (c == ' ' || c == '\t' || c == '\r' || c == '\n')) {
-                continue;  // strip insignificant JSON whitespace so 64-sensor pretty nv.json fits in sbl_page[4096]
+                continue;  // strip insignificant JSON whitespace so a pretty nv.json with 64 sensors fits
             }
-            if (nv_len + 1 >= sizeof sbl_page) {
+            if (nv_len + 1 >= GWNV_JSON_CAP) {
                 nv_overflow = true;
+                nv_raw_free();
                 return;
             }
-            sbl_page[nv_len++] = c;
+            nv_raw[nv_len++] = (char)c;
             if (nv_in_str) {
                 if (nv_esc) {
                     nv_esc = false;
@@ -751,12 +771,13 @@ void contact_nv_upload()
                 nv_in_str = true;
             }
         }
-        sbl_page[nv_len] = 0;
+        nv_raw[nv_len] = 0;
     } else if (u.status == UPLOAD_FILE_ABORTED) {
         nv_multipart = false;
         upload_unauth = false;
         upload_refused = false;
         nv_overflow = true;
+        nv_raw_free();
     }
 }
 
@@ -785,26 +806,30 @@ void contact_nv_post()
         return;
     }
     String plain;
-    const char *src = (const char *)sbl_page;
+    const char *src = nv_raw;
     size_t slen = nv_len;
     if (!mp) {
         plain = server.arg("plain");
         src = plain.c_str();
         slen = plain.length();
     }
-    char msg[160] = "";
-    if (!gwnv_parse_json(src, slen, &nv_doc, msg, sizeof msg)) {
+    char msg[256] = "";
+    bool parsed = gwnv_parse_json(src, slen, &nv_doc, msg, sizeof msg);
+    nv_raw_free();
+    if (!parsed) {
         server.send(400, "text/plain", String(msg) + "\n");
         return;
     }
     gwnv_io_t io = {sbl_out, sbl_in, sbl_drain, nullptr};
-    bool ok = gwnv_import(&io, &nv_doc, msg, sizeof msg);
+    gwnv_result_t r = gwnv_import(&io, &nv_doc, &nv_old, msg, sizeof msg);
     sbl_drain(nullptr);
-    if (!ok) {
-        server.send(500, "text/plain", String(msg) + "\n");
+    if (r != GWNV_UNCHANGED) {
+        client.stop();  // reconnect so wyzesense2mqtt-rs re-handshakes and refreshes GetSensorList
+    }
+    if (r != GWNV_IMPORTED) {
+        server.send(500, "text/plain", String(msg) + gwnv_result_note(r) + "\n");
         return;
     }
-    client.stop();  // reconnect so wyzesense2mqtt-rs re-handshakes and refreshes GetSensorList
     snprintf(msg, sizeof msg, "imported network %04X/%04X and %u sensors\n", nv_doc.pan, nv_doc.short_addr,
              (unsigned)nv_doc.n_sensors);
     server.send(200, "text/plain", msg);

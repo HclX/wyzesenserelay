@@ -855,11 +855,15 @@ static esp_err_t contact_nv_get(httpd_req_t *req)
         return ESP_OK;
     }
     char msg[128] = "";
-    char *json = malloc(4608);
+    char query[16] = "", old[4] = "";
+    bool want_old = httpd_req_get_url_query_str(req, query, sizeof query) == ESP_OK &&
+                    httpd_query_key_value(query, "old", old, sizeof old) == ESP_OK && old[0] == '1';
+    char *json = malloc(GWNV_JSON_CAP);
     if (!json) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
     }
-    if (!contact_nv_export(json, 4608, msg, sizeof msg)) {
+    if (want_old ? !contact_nv_old(json, GWNV_JSON_CAP, msg, sizeof msg)
+                 : !contact_nv_export(json, GWNV_JSON_CAP, msg, sizeof msg)) {
         free(json);
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, msg);
     }
@@ -878,7 +882,7 @@ static esp_err_t contact_nv_post(httpd_req_t *req)
     if (req->content_len <= 0 || req->content_len > 12288) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "expected an openwyzesense-nv-json v1 document");
     }
-    char msg[160] = "";
+    char msg[256] = "";
     char *raw = malloc(12289);
     gwnv_doc_t *doc = malloc(sizeof *doc);
     if (!raw || !doc) {
@@ -896,10 +900,10 @@ static esp_err_t contact_nv_post(httpd_req_t *req)
     }
     bool ok = contact_nv_import(doc, msg, sizeof msg);
     free(doc);
+    relay_task_reconnect();  // the server reads the table again, also after a failure half way
     if (!ok) {
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, msg);
     }
-    relay_task_reconnect();
     return httpd_resp_sendstr(req, msg);
 }
 
