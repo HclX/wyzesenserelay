@@ -5,6 +5,7 @@ idf_component_register(SRCS "../../../relay/relay.c" "../../../relay/sock_posix.
                             "../../../contact/sblprobe.c" "../../../contact/gwsync.c" "../../../contact/gwnv.c"
                             "../../../contact/cjtag.c" "../../../contact/stock_image.c"
                             "../../../web/multipart.c" "../../../web/http_auth.c"
+                            "../../../web/json.c" "../../../web/form.c"
                             "../../../web/mdns_pkt.c" "../../../rig/rig.c"
                             "../../../station/history.c" "../../../station/dump_store.c"
                        INCLUDE_DIRS "../../../relay" "../../../contact" "../../../web" "../../../rig"

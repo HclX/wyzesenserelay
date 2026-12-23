@@ -71,7 +71,7 @@ target_link_options(test_buffer PRIVATE -fsanitize=address,undefined)
 add_test(NAME relay_buffer COMMAND test_buffer)
 
 # the relays' web upload parsing, HTTP auth, and mDNS responder (web/, shared with their one page index.html)
-add_library(ows_web STATIC web/multipart.c web/http_auth.c web/mdns_pkt.c)
+add_library(ows_web STATIC web/multipart.c web/http_auth.c web/mdns_pkt.c web/json.c web/form.c)
 target_include_directories(ows_web PUBLIC web)
 target_compile_options(ows_web PRIVATE -Wall -Wextra -Werror)
 
@@ -92,6 +92,12 @@ target_link_libraries(test_mdns PRIVATE ows_web)
 target_compile_options(test_mdns PRIVATE -Wall -Wextra -Werror -fsanitize=address,undefined)
 target_link_options(test_mdns PRIVATE -fsanitize=address,undefined)
 add_test(NAME mdns COMMAND test_mdns)
+
+add_executable(test_json_form host/test_json_form.c)
+target_link_libraries(test_json_form PRIVATE ows_web)
+target_compile_options(test_json_form PRIVATE -Wall -Wextra -Werror -fsanitize=address,undefined)
+target_link_options(test_json_form PRIVATE -fsanitize=address,undefined)
+add_test(NAME json_form COMMAND test_json_form)
 
 # the battery rig's core (rig/, #95): measuring a sensor's current from its supply's voltage alone
 add_library(ows_rig STATIC rig/rig.c)

@@ -16,7 +16,9 @@
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "form.h"
 #include "http_auth.h"
+#include "json.h"
 #include "multipart.h"
 #include "net.h"
 #include "ows_fetch.h"
@@ -96,24 +98,6 @@ static esp_err_t pads_motion_v1_get(httpd_req_t *req)
     return send_pad_jpg(req, pads_motion_v1_start, pads_motion_v1_end);
 }
 
-// a JSON string of s into out: quotes, backslashes and control characters escaped
-static void js(char *out, size_t cap, const char *s)
-{
-    size_t n = 0;
-    out[n++] = '"';
-    for (; *s && n + 8 < cap; s++) {
-        if (*s == '"' || *s == '\\') {
-            out[n++] = '\\', out[n++] = *s;
-        } else if ((unsigned char)*s < 0x20) {
-            n += (size_t)snprintf(out + n, cap - n, "\\u%04x", (unsigned char)*s);
-        } else {
-            out[n++] = *s;
-        }
-    }
-    out[n++] = '"';
-    out[n] = 0;
-}
-
 // what the page shows (matching the ESP8266 build's /api/status)
 static esp_err_t api_status(httpd_req_t *req)
 {
@@ -130,7 +114,7 @@ static esp_err_t api_status(httpd_req_t *req)
     if (settings.role != ROLE_STATION) {
         contact_gwsync_steps(steps_raw, sizeof steps_raw);
     }
-    js(steps, sizeof steps, steps_raw);
+    json_str(steps, sizeof steps, steps_raw);
     const esp_partition_t *run = esp_ota_get_running_partition();
     wifi_ap_record_t ap;
     int rssi = net_connected() && esp_wifi_sta_get_ap_info(&ap) == ESP_OK ? ap.rssi : 0;
@@ -147,39 +131,39 @@ static esp_err_t api_status(httpd_req_t *req)
         snprintf(log_raw, sizeof log_raw, "station-only mode");
     }
     snprintf(build, sizeof build, "%s (%s)", relay_tag + 18, run ? run->label : "?");
-    js(gwmsg, sizeof gwmsg,
-       g ? g->msg : (settings.role == ROLE_STATION ? "provisioning station (the relay is off)" : ""));
+    json_str(gwmsg, sizeof gwmsg,
+             g ? g->msg : (settings.role == ROLE_STATION ? "provisioning station (the relay is off)" : ""));
     carried[0] = running[0] = 0;
     if (g) {
-        char v[96];
-        js(v, sizeof v, g->carried.version);
-        snprintf(carried, sizeof carried, "{\"version\":%.40s,\"id\":\"%02x%02x%02x%02x%02x%02x%02x%02x\"}", v,
+        char v[80];  // a version has at most 39 characters
+        json_str(v, sizeof v, g->carried.version);
+        snprintf(carried, sizeof carried, "{\"version\":%s,\"id\":\"%02x%02x%02x%02x%02x%02x%02x%02x\"}", v,
                  g->carried.id[0], g->carried.id[1], g->carried.id[2], g->carried.id[3], g->carried.id[4],
                  g->carried.id[5], g->carried.id[6], g->carried.id[7]);
-        js(v, sizeof v, g->running.version);
-        snprintf(running, sizeof running, "{\"version\":%.40s,\"id\":\"%02x%02x%02x%02x%02x%02x%02x%02x\"}", v,
+        json_str(v, sizeof v, g->running.version);
+        snprintf(running, sizeof running, "{\"version\":%s,\"id\":\"%02x%02x%02x%02x%02x%02x%02x%02x\"}", v,
                  g->running.id[0], g->running.id[1], g->running.id[2], g->running.id[3], g->running.id[4],
                  g->running.id[5], g->running.id[6], g->running.id[7]);
     }
-    js(name, sizeof name, net_name());
-    js(mdns, sizeof mdns, net_mdns_host());
-    js(ssid, sizeof ssid, settings.ssid);
-    js(url, sizeof url, settings.url);
-    js(ip, sizeof ip, net_connected() ? net_ip() : "");
-    js(log_js, sizeof log_js, log_raw);
-    js(flash, sizeof flash, last_flash);
+    json_str(name, sizeof name, net_name());
+    json_str(mdns, sizeof mdns, net_mdns_host());
+    json_str(ssid, sizeof ssid, settings.ssid);
+    json_str(url, sizeof url, settings.url);
+    json_str(ip, sizeof ip, net_connected() ? net_ip() : "");
+    json_str(log_js, sizeof log_js, log_raw);
+    json_str(flash, sizeof flash, last_flash);
     char wp_js[40], wn_js[40], wr_js[40], wt_js[40], wm_js[40], wc_js[40], ws_js[40];
     char board_raw[33], board_js[80];
     snprintf(board_raw, sizeof board_raw, "%s", OWS_BOARD[0] ? OWS_BOARD : DEFAULT_BOARD);
-    js(board_js, sizeof board_js, board_raw);
-    js(wp_js, sizeof wp_js, settings.wire_power);
-    js(wn_js, sizeof wn_js, settings.wire_minus);
-    js(wr_js, sizeof wr_js, settings.wire_r);
-    js(wt_js, sizeof wt_js, settings.wire_t);
-    js(wm_js, sizeof wm_js, settings.wire_m);
-    js(wc_js, sizeof wc_js, settings.wire_c);
-    js(ws_js, sizeof ws_js, settings.wire_s);
-    js(cmac_js, sizeof cmac_js, g && g->mac[0] ? g->mac : gw_mac);
+    json_str(board_js, sizeof board_js, board_raw);
+    json_str(wp_js, sizeof wp_js, settings.wire_power);
+    json_str(wn_js, sizeof wn_js, settings.wire_minus);
+    json_str(wr_js, sizeof wr_js, settings.wire_r);
+    json_str(wt_js, sizeof wt_js, settings.wire_t);
+    json_str(wm_js, sizeof wm_js, settings.wire_m);
+    json_str(wc_js, sizeof wc_js, settings.wire_c);
+    json_str(ws_js, sizeof ws_js, settings.wire_s);
+    json_str(cmac_js, sizeof cmac_js, g && g->mac[0] ? g->mac : gw_mac);
     static const char *vias[] = {"auto", "cjtag", "sbl"};  // GWSYNC_VIA_*
     bool gw_checked = (g != NULL) || (settings.role == ROLE_STATION);
     const char *relay_state = (settings.role == ROLE_STATION) ? "down" : states[relay_task_state()];
@@ -221,32 +205,6 @@ static esp_err_t api_status(httpd_req_t *req)
     esp_err_t err = httpd_resp_sendstr(req, body);
     free(body);
     return err;
-}
-
-// a form field's value, URL-decoded, from an application/x-www-form-urlencoded body
-static bool form_value(const char *body, const char *key, char *out, size_t cap)
-{
-    size_t kl = strlen(key);
-    for (const char *p = body; p && *p; p = strchr(p, '&') ? strchr(p, '&') + 1 : NULL) {
-        if (strncmp(p, key, kl) != 0 || p[kl] != '=') {
-            continue;
-        }
-        size_t n = 0;
-        for (p += kl + 1; *p && *p != '&' && n + 1 < cap; p++) {
-            if (*p == '+') {
-                out[n++] = ' ';
-            } else if (*p == '%' && p[1] && p[2]) {
-                char h[3] = {p[1], p[2], 0};
-                out[n++] = (char)strtol(h, NULL, 16);
-                p += 2;
-            } else {
-                out[n++] = *p;
-            }
-        }
-        out[n] = 0;
-        return true;
-    }
-    return false;
 }
 
 static void restart_soon(void *arg)
@@ -1350,7 +1308,7 @@ static esp_err_t ota_check_get(httpd_req_t *req)
     }
     int unexp = (settings.role == ROLE_STATION) ? cjtag_task_unexported_count() : 0;
     char out[384], cur[64];
-    js(cur, sizeof cur, OWS_RELAY_VERSION);
+    json_str(cur, sizeof cur, OWS_RELAY_VERSION);
     snprintf(out, sizeof out,
              "{\"current\":%s,\"latest\":\"%s\",\"file\":\"%s\",\"size\":%u,\"sha256\":\"%s\",\"unexported_dumps\":%d}",
              cur, info.version, info.file, (unsigned)info.size, info.sha256, unexp);

@@ -104,6 +104,33 @@ jobs:
           name: esp8266-relay
           path: esp8266/.pio/build/d1_mini/firmware.bin
 
+  coverage:
+    # for information only: it never fails the run. The ESP shells (idf/main, esp8266/src) are not in it: they do not
+    # build for the host.
+    runs-on: ubuntu-24.04
+    needs: build-and-test
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Clang and llvm-cov
+        run: sudo apt-get update -q && sudo apt-get install -yq clang llvm
+
+      - name: Host tests with coverage
+        run: |
+          tools/coverage.sh
+          { echo '### C coverage of the host tests'; echo '```'; cat build/coverage/c_report.txt; echo '```'; } \
+            >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage-html
+          path: build/coverage/html
+
   release:
     # the release bundle (tools/release_bundle.py, manifest.json as openwyzesense's: wyzesense2mqtt-rs updates relays
     # from it): every run assembles it as an artifact; a v* tag publishes it as a GitHub Release (a tag with a '-' as a
