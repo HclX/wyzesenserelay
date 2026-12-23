@@ -22,7 +22,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 import host_proto as host  # noqa: E402
 import image_id  # noqa: E402
-from test_uart_sbl import STOCK_CCFG, FakeRom, chip  # noqa: E402
+from test_uart_sbl import STOCK_CCFG, FakeRom, chip, with_page29_mac  # noqa: E402
 
 HOST_BUILD = pathlib.Path(os.environ.get('OWS_HOST_BUILD', ROOT / 'build' / 'host'))
 GWSYNC = HOST_BUILD / 'ows-gwsync'
@@ -250,6 +250,16 @@ def test_another_image_is_replaced(contact, tmp_path):
     assert bytes(flash[: len(a)]) == a and bytes(flash[0x1E000:]) == before[0x1E000:]
     assert all(addr + n <= 0x1E000 for addr, n in c.writes)
     assert out['mac'] == '777B42DF' and c.pads == ['R', 'B', 'R']  # start, bootloader, into the new image
+
+
+def test_the_factory_mac_in_page_29_stays(contact, tmp_path):  # an image sent page by page that goes that far
+    flash = chip()
+    put(flash, image(2))
+    own = with_page29_mac(flash)
+    c, port, fifo = contact(flash)
+    code, out = run(port, fifo, image(1, size=0x1E000), tmp_path)
+    assert code != 0 and 'page 29' in out['message'], out
+    assert bytes(flash[0x1D000:0x1E000]) == own and all(addr + n <= 0x1D000 for addr, n in c.writes)
 
 
 def test_4wire_software_sbl_without_w_pad(contact, tmp_path):

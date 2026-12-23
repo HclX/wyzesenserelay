@@ -2,14 +2,15 @@
 
 #include <string.h>
 
+#include "endian.h"
+
 static size_t finish(uint8_t *out, size_t n)
 {
     uint16_t sum = 0;
     for (size_t i = 0; i < n; i++) {
         sum += out[i];
     }
-    out[n] = (uint8_t)(sum >> 8);
-    out[n + 1] = (uint8_t)sum;
+    ows_put_be16(out + n, sum);
     return n + 2;
 }
 
@@ -66,7 +67,7 @@ bool host_parse(const uint8_t *p, size_t n, host_pkt_t *out)
     for (size_t i = 0; i < n - 2; i++) {
         sum += p[i];
     }
-    if (sum != (uint16_t)(p[n - 2] << 8 | p[n - 1])) {
+    if (sum != ows_get_be16(p + n - 2)) {
         return false;
     }
     out->cmd = (uint16_t)(p[2] << 8 | p[4]);
@@ -113,12 +114,10 @@ size_t host_alarm_payload(uint8_t *out, const uint8_t *pt, size_t pt_len, uint64
         return 0;
     }
     n = pt[0] == 0xAB ? 23 : 16 + (size_t)pt[13];  // 13: the data length (12: the low-battery flag, FACTS.md)
-    if (n > pt_len) {
+    if (n > pt_len || 9 + n > HOST_MAX_PACKET) {
         return 0;
     }
-    for (int i = 0; i < 8; i++) {
-        out[i] = (uint8_t)(time_ms >> (56 - 8 * i));
-    }
+    ows_put_be64(out, time_ms);
     memcpy(out + 8, pt, n);
     out[8 + n] = rssi;
     return 9 + n;

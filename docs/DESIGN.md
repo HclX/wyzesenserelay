@@ -20,6 +20,12 @@ Technical architecture, hardware design constraints, flash/CCFG safety rules, an
 
 ---
 
+### Files shared with openwyzesense
+
+`common/`, `tools/image_id.py`, `tools/ws_bridge.py`, and the write path in `tools/sbl_common.py` / `tools/uart_sbl.py` come from [openwyzesense](https://github.com/HclX/openwyzesense). `tools/shared_files.py` compares them with the commit pinned in it: CI fails on a difference, and warns when openwyzesense's `main` has changed them. To take such a change, copy it and move `PINNED`.
+
+---
+
 ## Core Architecture
 
 ```mermaid
@@ -79,6 +85,7 @@ Proprietary stock firmware is **never** embedded in the repository or any relay 
 See [`docs/design/ccfg-rule.md`](design/ccfg-rule.md) for the full specification:
 - Never disable the debug port, set protection bits, alter `IMAGE_VALID_CONF`, make the bootloader unreachable, or overwrite a dongle's page 31 CCFG.
 - Every page-31 writer must go through `cjtag_write_page31_code` (`ccfg_safe` check, double-read, full-page verify, rollback on failure).
+- Page 29 (`0x1D000`) holds the factory MAC and key of newer units (v2 leak/climate, newer v1 contacts). Where it does, no writer replaces it: `cjtag_flash_page`, `sbl_stream_page` and `tools/sbl_common.py` refuse any other content and leave the unit's own page as it is. `sbl_flash` and the station check this before they write anything. `cjtag_write_image` (gateway images) leaves page 29 out, as the stock gateway only has zeros there.
 - Program-only fills of blank CCFG MAC bytes are allowed via `POST /contact/ccfg_mac` (`cjtag_fill_ccfg_mac`, no erase).
 - Bootloader backdoor configuration is inspectable/settable via `GET/POST /contact/bootloader` (`cjtag_set_backdoor`).
 

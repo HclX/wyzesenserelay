@@ -19,6 +19,11 @@ jobs:
       - name: Lint and format checks
         run: tools/lint.sh
 
+      - name: The files shared with openwyzesense are the same as in its pinned commit
+        run: |
+          uv run python tools/shared_files.py
+          uv run python tools/shared_files.py --latest  # warns only
+
   build-and-test:
     runs-on: ubuntu-24.04
     steps:

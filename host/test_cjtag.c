@@ -680,6 +680,33 @@ int main(void)
     CHECK(cjtag_write_image(&cj, image_fn, image, sizeof image, page_buf) == 0);  // nothing to do now
     CHECK(cjtag_write_image(&cj, image_fn, image, CJTAG_APP_END + 4, page_buf) == -1);
 
+    // 7b. Page 29 with the unit's factory MAC (newer units): another page 29 is refused, the unit's own is no write, and a
+    // gateway image that fills all of pages 0-29 leaves it out
+    {
+        static uint8_t all[CJTAG_APP_END], own[CJTAG_PAGE];
+        uint8_t *p29 = sim.flash + CJTAG_PAGE29_MAC_ADDR;
+        memcpy(p29, "77A9B885 and the key", 20);
+        memcpy(own, p29, sizeof own);
+        memcpy(all, sim.flash, sizeof all);
+        memset(all + CJTAG_PAGE29_MAC_ADDR, 0, CJTAG_PAGE);
+        all[(size_t)5 * CJTAG_PAGE] = 0x77;
+        cjtag_init(&cj, &io);
+        CHECK(cjtag_connect(&cj, true) && cj.has_p29_mac);
+        erases0 = sim.erases;
+        CHECK(cjtag_page29_differs(&cj, all + CJTAG_PAGE29_MAC_ADDR) && !cjtag_page29_differs(&cj, own));
+        CHECK(!cjtag_flash_page(&cj, CJTAG_PAGE29_IDX, all + CJTAG_PAGE29_MAC_ADDR, false));
+        CHECK(strstr(cj.error, "factory MAC") && cjtag_flash_page(&cj, CJTAG_PAGE29_IDX, own, false));
+        CHECK(sim.erases == erases0);
+        CHECK(cjtag_write_image(&cj, image_fn, all, sizeof all, page_buf) == 1 && !strcmp(cj.written_pages, "5"));
+        CHECK(!memcmp(p29, own, sizeof own));
+        memset(p29, 0xFF, 32);  // no MAC there: a page like any other
+        cjtag_init(&cj, &io);
+        CHECK(cjtag_connect(&cj, true) && !cj.has_p29_mac);
+        CHECK(!cjtag_page29_differs(&cj, own));
+        CHECK(cjtag_write_image(&cj, image_fn, all, sizeof all, page_buf) == 1 && !strcmp(cj.written_pages, "29"));
+        memset(p29, 0xFF, CJTAG_PAGE);
+    }
+
     // 8. BL_CONFIG (the one page-31 write allowed): only that word changes; refusals; a failed write put back
     uint8_t *ccfg = sim.flash + CJTAG_CCFG_ADDR;
     put_le32(ccfg + CJTAG_CCFG_TAP_DAP_0, 0xFFC500C5u);

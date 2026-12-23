@@ -27,6 +27,7 @@
 #define CJTAG_CCFG_BL_CONFIG   0x30u
 #define CJTAG_CCFG_TAP_DAP_0   0x3Cu
 #define CJTAG_CCFG_IMAGE_VALID 0x44u
+#define CJTAG_PAGE29_IDX       29u
 #define CJTAG_PAGE29_MAC_ADDR  0x0001D000u  // the MAC of the newer units (v1 contacts too), CCFG slot blank
 #define CJTAG_MAX_BL_PIN       14u          // 5x5 package: DIO0-14 (TI errata SWRZ062F advisory 13)
 #define CJTAG_ICEPICK_IDCODE   0x0B9BE02Fu  // CC13x0 ICEPick-C IDCODE (ignoring 4-bit version)
@@ -87,11 +88,17 @@ bool cjtag_dump_fcfg1(cjtag_t *c, uint8_t *out_1k);
 
 // Erase and program a single 4 KB flash page via the CC1310 ROM Hard-API in SRAM, then read back and verify all
 // 4096 bytes and confirm page 31's CRC is unchanged.
-// Hard rule: page_idx >= 31 is unconditionally refused; page_idx == 30 requires allow_nv == true.
+// Hard rules: page_idx >= 31 is unconditionally refused; page_idx == 30 requires allow_nv == true; page 29 is refused
+// if it holds the unit's factory MAC (and key) and data_4k is not the same page.
 bool cjtag_flash_page(cjtag_t *c, uint32_t page_idx, const uint8_t *data_4k, bool allow_nv);
 
+// Page 29 holds this unit's factory MAC, and data_4k is something else: an image that may not go on this unit. False
+// also if the page cannot be read (cjtag_flash_page then fails).
+bool cjtag_page29_differs(cjtag_t *c, const uint8_t *data_4k);
+
 // Writes the image (image(ctx, off, buf, n) fills buf from the image) to pages 0-29 page by page, pages already equal
-// skipped, through cjtag_flash_page (its checks). buf_4k: the caller's 4 KB buffer. Returns the pages written, or
+// skipped, through cjtag_flash_page (its checks). For gateway images: page 29 is left out if it holds the unit's factory
+// MAC (a stock gateway has only zeros there). buf_4k: the caller's 4 KB buffer. Returns the pages written, or
 // -1 (c->error says why).
 typedef bool (*cjtag_image_fn)(void *ctx, uint32_t off, uint8_t *buf, size_t n);
 int cjtag_write_image(cjtag_t *c, cjtag_image_fn image, void *ctx, uint32_t image_len, uint8_t *buf_4k);

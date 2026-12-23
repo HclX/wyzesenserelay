@@ -193,6 +193,39 @@ def test_flash_can_wipe_page_30(rom, tmp_path):  # #61: --nv wipe; page 31 still
     assert all(a + n <= 0x1F000 for a, n in r.writes)
 
 
+def with_page29_mac(flash):  # a newer unit: its factory MAC and key in page 29
+    flash[0x1D000:0x1D020] = b'77A9B885' + bytes(range(1, 25))
+    return bytes(flash[0x1D000:0x1E000])
+
+
+def big_image(tmp, page29):  # an app image over all of pages 0-29, as a dump of a unit has them
+    app = struct.pack('<II', 0x20004000, 0x101) + b'\x5a' * (0x1D000 - 8) + page29
+    (tmp / 'app.bin').write_bytes(app)
+    return tmp / 'app.bin'
+
+
+@pytest.mark.parametrize('page29', [b'77000001' + b'\x11' * 0xFF8, b'\0' * 0x1000], ids=['another unit', 'filler'])
+def test_page_29_with_the_factory_mac_is_not_overwritten(rom, tmp_path, page29):
+    flash = chip()
+    with_page29_mac(flash)
+    before = bytes(flash)
+    r, port = rom(flash)
+    p = run(port, 'flash', big_image(tmp_path, page29), '--yes')
+    assert p.returncode != 0 and 'page 29' in p.stdout + p.stderr
+    assert bytes(flash) == before and not r.writes
+
+
+def test_the_units_own_page_29_may_be_in_the_image(rom, tmp_path):  # a restore from its dump
+    flash = chip()
+    own = with_page29_mac(flash)
+    before = bytes(flash)
+    app = big_image(tmp_path, own)
+    r, port = rom(flash)
+    p = run(port, 'flash', app, '--yes')
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert bytes(flash[:0x1E000]) == app.read_bytes() and bytes(flash[0x1E000:]) == before[0x1E000:]
+
+
 def test_a_second_connection_to_a_synced_bootloader(rom):
     r, port = rom(chip())
     first = run(port, 'check')

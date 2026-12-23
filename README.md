@@ -144,7 +144,7 @@ An ESP32 or ESP32-S3 relay can temporarily act as a **Provisioning station** to 
    - Click **Identify**, hold both probes steadily on the pads until the status reports **Identified** (with a chime), then lift the probes.
 4. **Dump (back up) or Flash:**
    - **Dump:** Click **Arm Dump**, touch the probes back onto the same pads, and wait for the progress bar to finish. Your browser automatically downloads `sensor_<MAC>_flash.bin` (128 KB) and `sensor_<MAC>_fcfg1.bin` (1 KB). *Always dump a unit before flashing it.*
-   - **Flash:** Select a `.bin` firmware image (optionally check **Wipe NV** if you want to clear page 30), click **Arm Flash**, and hold the probes on the pads until complete. Pages 0–29 are written and verified; page 31 (CCFG/MAC) is never touched.
+   - **Flash:** Select a `.bin` firmware image (optionally check **Wipe NV** if you want to clear page 30), click **Arm Flash**, and hold the probes on the pads until complete. Pages 0–29 are written and verified (page 29 is never overwritten where it holds the sensor's factory MAC and key, so another sensor's dump is refused); page 31 (CCFG/MAC) is never touched.
 5. **Return to Relay mode:** Go to **Setup → Device role**, select **Relay**, and click **Save**.
 
 ---
