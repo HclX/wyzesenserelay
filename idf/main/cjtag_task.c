@@ -284,16 +284,25 @@ static void sha256_16(const uint8_t *data, size_t len, uint8_t out16[16])
 // Known stock Wyze Page 0 (0x00000..0x00FFF) SHA-256 fingerprints (hashes only, zero proprietary bytes).
 typedef struct {
     const char *sha256_prefix;  // lowercase hex prefix (at least 16 chars)
-    const char *model;          // "contact-v1", "motion-v1", "leak-v2", "climate-v2", "dongle"
+    const char *model;          // "contact-v1", "motion-v1", "leak-v2", "climate-v2",
+                                // "motion-v2", "contact-v2", "keypad", "dongle"
     const char *label;
 } stock_p0_fp_t;
 
 static const stock_p0_fp_t k_stock_p0_table[] = {
-    {"226aae02a50ddd92", "contact-v1", "Stock contact-v1"}, {"6b47d2050d7c91f9", "contact-v1", "Stock contact-v1"},
-    {"6e81019f4d534556", "contact-v1", "Stock contact-v1"}, {"b8c69c31d431cd06", "motion-v1", "Stock motion-v1"},
-    {"f877e009d291f9f3", "motion-v1", "Stock motion-v1"},   {"dbfc7050f196bc8b", "leak-v2", "Stock leak-v2"},
-    {"571a5bbc1508e38c", "climate-v2", "Stock climate-v2"}, {"05055a2615306a04", "dongle", "Stock gateway v1.8"},
-    {"f3ab8d9aed683b58", "dongle", "Stock gateway v1.4"},   {NULL, NULL, NULL},
+    {"226aae02a50ddd92", "contact-v1", "Stock contact-v1"},
+    {"6b47d2050d7c91f9", "contact-v1", "Stock contact-v1"},
+    {"6e81019f4d534556", "contact-v1", "Stock contact-v1"},
+    {"b8c69c31d431cd06", "motion-v1", "Stock motion-v1"},
+    {"f877e009d291f9f3", "motion-v1", "Stock motion-v1"},
+    {"dbfc7050f196bc8b", "leak-v2", "Stock leak-v2"},
+    {"571a5bbc1508e38c", "climate-v2", "Stock climate-v2"},
+    {"f470221fd87aa42a", "motion-v2", "Stock motion-v2"},
+    {"8a93937f6e525e10", "contact-v2", "Stock contact-v2"},
+    {"ab7ad341f07ea27a", "keypad", "Stock keypad"},
+    {"05055a2615306a04", "dongle", "Stock gateway v1.8"},
+    {"f3ab8d9aed683b58", "dongle", "Stock gateway v1.4"},
+    {NULL, NULL, NULL},
 };
 
 static const char *model_from_board_id(uint32_t board_id)
@@ -307,6 +316,10 @@ static const char *model_from_board_id(uint32_t board_id)
             return "leak-v2";  // crc32("Wyze Sense v2 leak")
         case 0xCB92068Bu:
             return "climate-v2";  // crc32("Wyze Sense v2 climate")
+        case 0x47EE9F39u:
+            return "motion-v2";  // crc32("Wyze Sense v2 motion")
+        case 0xBD041444u:
+            return "contact-v2";  // crc32("Wyze Sense v2 contact")
         case 0xAA026E9Cu:
             return "dongle";  // crc32("Wyze Sense dongle")
         default:
@@ -319,6 +332,12 @@ static const char *model_from_board_name(const char *board)
     if (!board || !board[0]) {
         return NULL;
     }
+    if (strstr(board, "v2 contact") || strstr(board, "contact_v2") || strstr(board, "contact-v2")) {
+        return "contact-v2";
+    }
+    if (strstr(board, "v2 motion") || strstr(board, "motion_v2") || strstr(board, "motion-v2")) {
+        return "motion-v2";
+    }
     if (strstr(board, "contact")) {
         return "contact-v1";
     }
@@ -330,6 +349,9 @@ static const char *model_from_board_name(const char *board)
     }
     if (strstr(board, "climate")) {
         return "climate-v2";
+    }
+    if (strstr(board, "keypad")) {
+        return "keypad";
     }
     if (strstr(board, "dongle")) {
         return "dongle";

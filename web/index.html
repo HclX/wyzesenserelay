@@ -223,6 +223,9 @@ tr:last-child td{border-bottom:0}
 <option value=motion-v1>motion-v1 (Wyze v1 motion)</option>
 <option value=leak-v2>leak-v2 (Wyze v2 leak)</option>
 <option value=climate-v2>climate-v2 (Wyze v2 climate)</option>
+<option value=motion-v2>motion-v2 (Wyze v2 motion)</option>
+<option value=contact-v2>contact-v2 (Wyze v2 contact)</option>
+<option value=keypad>keypad (Wyze KP3U, backup/pads)</option>
 </select>
 <input type=text id=cjrelver placeholder="latest" style="width:88px;flex:none">
 <button class="btn ghost" id=cjrelbtn style="margin:0;padding:8px 12px">Fetch &amp; Stage</button>
@@ -632,7 +635,7 @@ parts.push(h.sbl_state=='ok'?'SBL: ON':h.sbl_state=='enable_no_erase'?'SBL: OFF 
 parts.push(h.in_history?'Backed up (NVS)':h.cached_slot>=0?'Cached (slot #'+(h.cached_slot+1)+')':'Not backed up');
 setText($('cjhealth'),parts.join(' · '));
 const mk=c.mac+':'+(h.model||'');
-if(h.model&&mk!=cjLastModelKey&&['contact-v1','motion-v1','leak-v2','climate-v2'].includes(h.model)){
+if(h.model&&mk!=cjLastModelKey&&['contact-v1','motion-v1','leak-v2','climate-v2','motion-v2','contact-v2','keypad'].includes(h.model)){
 cjLastModelKey=mk;$('cjrelsensor').value=h.model;updatePadView()}
 const needRep=(h.mac_source!='ccfg'||h.sbl_state!='ok');
 $('cjrepdiag').hidden=!needRep;
@@ -668,7 +671,13 @@ note:'<b>CR2450 battery bay (6 pads, battery out):</b> VCC (+3 V) · GND (center
 'motion-v1':{title:'motion-v1 (Wyze v1 motion)',img:'/pads/motion-v1.jpg',
 note:'<b>Battery bay (battery out, rotated upright):</b> V+ side spring clip · VBAT− / V− GND · <b>M</b> cJTAG TMSC · <b>C</b> cJTAG TCKC · <b>R</b> DIO1 RX / SBL backdoor (active low) · <b>T</b> DIO0 TX · <b>S</b> RESET_N. Some units ship with SBL disabled — use cJTAG to back up &amp; enable.'},
 'climate-v2':{title:'climate-v2 (Wyze v2 climate)',img:'/pads/climate-v2.jpg',
-note:'<b>CR2450 battery bay (battery out):</b> VCC (+3.3 V) side spring tab · VBAT− / GND center clip &amp; adjacent pad · <b>T</b> (DIO0) UART0 TX · <b>R</b> (DIO1) UART0 RX / ROM SBL backdoor (active low). MAC is preserved on Page 29.'}};
+note:'<b>CR2450 battery bay (battery out):</b> VCC (+3.3 V) side spring tab · VBAT− / GND center clip &amp; adjacent pad · <b>T</b> (DIO0) UART0 TX · <b>R</b> (DIO1) UART0 RX / ROM SBL backdoor (active low). MAC is preserved on Page 29.'},
+'motion-v2':{title:'motion-v2 (Wyze v2 motion)',img:'/pads/motion-v2.jpg',
+note:'<b>2×AAA battery header unplugged:</b> <b>C</b> cJTAG TCKC · <b>M</b> cJTAG TMSC · <b>R</b> DIO1 RX / SBL backdoor (active low) · <b>T</b> DIO0 TX · <b>GND (−)</b> left of W216B PIR. Power 3.0–3.3 V via battery header. MAC is preserved on Page 29.'},
+'contact-v2':{title:'contact-v2 (Wyze v2 contact)',img:'/pads/contact-v2.jpg',
+note:'<b>1×AAA battery bay (battery out, 2×4 pads):</b> Top-left <b>VCC</b> (1.5 V boost, 2.6–3.0 V works for SBL dump) · bottom spring <b>GND</b> · bottom-left <b>T</b> (DIO0 TX) · bottom-right <b>R</b> (DIO1 RX / SBL backdoor). MAC is preserved on Page 29.'},
+'keypad':{title:'keypad (Wyze KP3U)',img:'/pads/keypad.jpg',
+note:'<b>AA battery bay (2×5 pads, batteries out):</b> Top-right <b>C</b> cJTAG TCKC · second-right <b>M</b> cJTAG TMSC · 4th-left <b>GND</b> · bottom-right <b>+4.5 V</b>. ROM SBL is disabled in stock CCFG (use 2-pin cJTAG). <b>Never wipe Page 30</b> (MAC/key live in Page 30 NV).'}};
 function updatePadView(){const k=$('cjrelsensor').value||'contact-v1';const info=PAD_INFO[k]||PAD_INFO['contact-v1'];
 setText($('cjpadsum'),'Test pads — '+info.title);
 const im=$('cjpadimg');if(info.img){if(im.getAttribute('src')!=info.img)im.src=info.img;im.hidden=false}else{im.hidden=true;im.removeAttribute('src')}

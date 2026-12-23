@@ -417,15 +417,16 @@ static bool stream_slot_a_to_stage(const char *slot_url, char *err, size_t err_c
 
 static bool valid_sensor_model(const char *s)
 {
-    return s &&
-           (!strcmp(s, "contact-v1") || !strcmp(s, "motion-v1") || !strcmp(s, "leak-v2") || !strcmp(s, "climate-v2"));
+    return s && (!strcmp(s, "contact-v1") || !strcmp(s, "motion-v1") || !strcmp(s, "leak-v2") ||
+                 !strcmp(s, "climate-v2") || !strcmp(s, "motion-v2") || !strcmp(s, "contact-v2"));
 }
 
 bool ows_fetch_stage_release(const char *sensor, const char *version, bool wipe_nv, char *msg, size_t msg_cap)
 {
     msg[0] = '\0';
     if (!valid_sensor_model(sensor)) {
-        snprintf(msg, msg_cap, "unknown sensor model (expected contact-v1, motion-v1, leak-v2, climate-v2)");
+        snprintf(msg, msg_cap,
+                 "unknown sensor model (expected contact-v1, motion-v1, leak-v2, climate-v2, motion-v2, contact-v2)");
         return false;
     }
 

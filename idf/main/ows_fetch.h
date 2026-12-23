@@ -5,7 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-// sensor: "contact-v1", "motion-v1", "leak-v2", or "climate-v2"
+// sensor: "contact-v1", "motion-v1", "leak-v2", "climate-v2", "motion-v2", or "contact-v2"
 // version: NULL / "" / "latest" for the latest release, or a tag like "v0.2.17" / "0.2.17"
 bool ows_fetch_stage_release(const char *sensor, const char *version, bool wipe_nv, char *msg, size_t msg_cap);
 
