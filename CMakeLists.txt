@@ -103,3 +103,14 @@ target_link_libraries(test_rig PRIVATE ows_rig m)
 target_compile_options(test_rig PRIVATE -Wall -Wextra -Werror -O2 -fsanitize=address,undefined)
 target_link_options(test_rig PRIVATE -fsanitize=address,undefined)
 add_test(NAME rig COMMAND test_rig)
+
+# the station's logic without ESP-IDF (station/, #36): the history of backed-up sensors
+add_library(ows_station STATIC station/history.c)
+target_include_directories(ows_station PUBLIC station)
+target_compile_options(ows_station PRIVATE -Wall -Wextra -Werror)
+
+add_executable(test_history host/test_history.c)
+target_link_libraries(test_history PRIVATE ows_station)
+target_compile_options(test_history PRIVATE -Wall -Wextra -Werror -fsanitize=address,undefined)
+target_link_options(test_history PRIVATE -fsanitize=address,undefined)
+add_test(NAME history COMMAND test_history)
