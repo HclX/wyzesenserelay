@@ -103,6 +103,7 @@ Mutually exclusive with relay mode (restarts to switch):
 ### 8. Security & Fallback SoftAP Lifecycle (`web/http_auth.c`)
 
 - Once `admin_pass` (or bridge `token`) is configured, mutating HTTP endpoints require HTTP Basic (`admin:<pass>`) or `Authorization: Bearer <pass>`. `GET /setup` never echoes secrets.
+- With neither set (after the first setup), those endpoints are open to the network. The Status page shows a warning. The bring-up endpoints `/debug/*`, some of which write any flash page, never work then: they answer `403` until a password is set (`http_auth_strict`). The ESP8266 has them only in builds with `OWS_DEBUG_UART`.
 - Fallback SoftAP (`OWS-relay-XXXX`) opens after STA reconnect backoff (`~90–120 s`), tears down immediately on `GOT_IP`, and closes after 15 minutes idle while continuing STA retries.
 
 ---

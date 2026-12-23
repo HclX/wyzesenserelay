@@ -108,7 +108,7 @@ tools/pio.sh run -t upload --upload-port /dev/ttyUSB0
    - **Wiring:** Optionally assign each pad's wire colour.
    - **Network:** Enter your 2.4 GHz Wi-Fi SSID and password.
    - **Bridge:** Enter your `wyzesense2mqtt-rs` host and port (e.g. `192.168.1.10:8080`, `bridge.enabled: true` in `wyzesense2mqtt-rs`) and bridge token if configured.
-   - **Admin password (optional):** Protects setup, OTA, and radio actions (if unset, the bridge token is used when set).
+   - **Admin password (recommended):** Protects setup, OTA, and everything that writes to the contact board (if unset, the bridge token is used when set). With neither, anyone on your network can do these things, and the Status page says so.
 4. Click **Save**. The relay restarts, connects to your Wi-Fi, shuts down the setup AP, and advertises **`http://ows-relay-xxxx.local/`** via mDNS.
 
 ---

@@ -320,6 +320,18 @@ static bool require_auth(httpd_req_t *req)
     return false;
 }
 
+// The bring-up endpoints: closed while no password is set
+static bool require_password(httpd_req_t *req)
+{
+    char hdr[256] = "";
+    httpd_req_get_hdr_value_str(req, "Authorization", hdr, sizeof hdr);
+    if (http_auth_strict(hdr, settings.admin_pass, settings.token) == HTTP_AUTH_NO_SECRET) {
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "set an admin password first (setup)");
+        return false;
+    }
+    return require_auth(req);
+}
+
 static esp_err_t setup_post(httpd_req_t *req)
 {
     if (!require_auth(req) || refused_busy(req)) {
@@ -579,7 +591,7 @@ static esp_err_t contact_console_post(httpd_req_t *req)
 // start -> the contact restarted and its UART for M ms (at most 10000), as hex.
 static esp_err_t debug_cjtag_page_post(httpd_req_t *req)
 {
-    if (!require_auth(req) || refused_relay_disabled(req) || refused_busy(req)) {
+    if (!require_password(req) || refused_relay_disabled(req) || refused_busy(req)) {
         return ESP_OK;
     }
     static uint8_t page[4096];
@@ -637,7 +649,7 @@ static esp_err_t contact_vddr_post(httpd_req_t *req)
 
 static esp_err_t debug_capture_post(httpd_req_t *req)
 {
-    if (!require_auth(req) || refused_relay_disabled(req) || refused_busy(req)) {
+    if (!require_password(req) || refused_relay_disabled(req) || refused_busy(req)) {
         return ESP_OK;
     }
     static uint8_t send[256], got[4096];
@@ -662,7 +674,7 @@ static esp_err_t debug_capture_post(httpd_req_t *req)
 // Bring-up: POST /debug/sample?wait=W&n=N&gap=G&addr=0x..&len=L&restart=0|1 (see contact_sample)
 static esp_err_t debug_sample_post(httpd_req_t *req)
 {
-    if (!require_auth(req) || refused_relay_disabled(req) || refused_busy(req)) {
+    if (!require_password(req) || refused_relay_disabled(req) || refused_busy(req)) {
         return ESP_OK;
     }
     static char out[3072];
@@ -681,7 +693,7 @@ static esp_err_t debug_sample_post(httpd_req_t *req)
 // bytes) -> its code area written, the CCFG kept (cjtag_write_page31_code); the page as it was comes back.
 static esp_err_t debug_page31_handler(httpd_req_t *req)
 {
-    if (!require_auth(req) || refused_relay_disabled(req) || refused_busy(req)) {
+    if (!require_password(req) || refused_relay_disabled(req) || refused_busy(req)) {
         return ESP_OK;
     }
     static uint8_t code[0xFA8], page[4096];

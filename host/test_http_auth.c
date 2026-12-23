@@ -23,6 +23,14 @@ int main(void)
     CHECK(http_auth_ok(NULL, "", ""));
     CHECK(http_auth_ok("", NULL, NULL));
 
+    // the bring-up endpoints are closed then, and need the secret as the others do
+    CHECK(http_auth_strict(NULL, "", "") == HTTP_AUTH_NO_SECRET);
+    CHECK(http_auth_strict("Bearer x", NULL, NULL) == HTTP_AUTH_NO_SECRET);
+    CHECK(http_auth_strict(NULL, "s3cr3t", "") == HTTP_AUTH_WRONG);
+    CHECK(http_auth_strict("Bearer wrong", "s3cr3t", "") == HTTP_AUTH_WRONG);
+    CHECK(http_auth_strict("Bearer s3cr3t", "s3cr3t", "") == HTTP_AUTH_OK);
+    CHECK(http_auth_strict("Bearer tok", "", "tok") == HTTP_AUTH_OK);
+
     // admin_pass takes precedence over token; falls back to token when admin_pass is empty
     CHECK(!strcmp(http_auth_secret("adm1", "tok1"), "adm1"));
     CHECK(!strcmp(http_auth_secret("", "tok1"), "tok1"));

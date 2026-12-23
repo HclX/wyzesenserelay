@@ -274,6 +274,19 @@ bool require_auth()
     return false;
 }
 
+#ifdef OWS_DEBUG_UART
+// The bring-up endpoints: closed while no password is set
+bool require_password()
+{
+    String hdr = server.header("Authorization");
+    if (http_auth_strict(hdr.c_str(), settings.admin_pass, settings.token) == HTTP_AUTH_NO_SECRET) {
+        server.send(403, "text/plain", "set an admin password first (setup)");
+        return false;
+    }
+    return require_auth();
+}
+#endif
+
 // 503 while the start-up check runs
 bool refused_busy()
 {
@@ -407,6 +420,9 @@ void contact_reset_post()
 // Bring-up: GET /debug/boot: only the reset into the contact's bootloader (R held low across S)
 void debug_boot()
 {
+    if (!require_password() || refused_busy()) {
+        return;
+    }
     contact_enter_bootloader();
     server.send(200, "text/plain", "reset into the bootloader\n");
 }
@@ -414,6 +430,9 @@ void debug_boot()
 // Bring-up: GET /debug/sdrive: into the bootloader with S driven high after the reset (not just released), and left so
 void debug_sdrive()
 {
+    if (!require_password() || refused_busy()) {
+        return;
+    }
     Serial1.flush();
     digitalWrite(CONTACT_R_GPIO, LOW);
     pinMode(CONTACT_R_GPIO, OUTPUT);
@@ -431,6 +450,9 @@ void debug_sdrive()
 // Bring-up: GET /debug/follow: drives D2 and D4 low then high in turn and reports D7 (the line from T) each time
 void debug_follow()
 {
+    if (!require_password() || refused_busy()) {
+        return;
+    }
     String out;
     const int pins[] = {OWS_CONTACT_RESET, 2};
     const char *names[] = {"D2", "D4"};
@@ -456,6 +478,9 @@ void debug_follow()
 // Bring-up: GET /debug/t: D7 as a plain input with its pull-up (out of the UART), read 20 times, then a restart
 void debug_t()
 {
+    if (!require_password() || refused_busy()) {
+        return;
+    }
     pinMode(13, INPUT_PULLUP);
     delay(5);
     String out = "D7 as GPIO input, pull-up:";
@@ -471,6 +496,9 @@ void debug_t()
 // Bring-up: GET /debug/pins: the levels on the contact's lines, released (S read as input; R is UART1's TX)
 void debug_pins()
 {
+    if (!require_password() || refused_busy()) {
+        return;
+    }
     char out[96];
     snprintf(out, sizeof out, "S(D2)=%d T(D7)=%d R(D4)=%d\n", digitalRead(OWS_CONTACT_RESET), digitalRead(13),
              digitalRead(2));
@@ -481,7 +509,7 @@ void debug_pins()
 // (the relay is not reading meanwhile: this runs inside loop())
 void debug_uart()
 {
-    if (!require_auth() || refused_busy()) {
+    if (!require_password() || refused_busy()) {
         return;
     }
     String hex = server.arg("send"), out;
