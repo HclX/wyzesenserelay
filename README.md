@@ -123,7 +123,7 @@ Once on your network, open `http://<relay-ip>/` (or `http://ows-relay-xxxx.local
   - **Custom radio firmware:** Flash a custom CC1310 `.bin` directly to the contact board.
   - **Stock gateway firmware (optional):** Upload a 128 KB Wyze v1.8 dongle flash dump (`FLASH.bin`) to store it in the relay's dedicated flash partition, then select **Stock Wyze v1.8** under **Contact firmware** in **Setup**.
 - **Setup:** Change Wi-Fi, bridge URL/token, admin password, wire colours, contact firmware (`OpenWyzeSense` vs `Stock Wyze v1.8`), update transport (`auto`, `cjtag`, `sbl`), or **Device role**.
-- **Probe (ESP32 / ESP32-S3):** When **Device role** is set to **Provisioning station**, clip `+`/`-` to a target sensor's battery holder (battery removed) and touch the `R`/`T` probes to its pads to **Identify**, **Dump** (save 128 KB flash backup), and **Flash** sensors.
+- **Probe (ESP32 / ESP32-S3):** When **Device role** is set to **Provisioning station**, clip `+`/`-` to a target sensor's battery holder (battery removed) and touch the `R`/`T` probes to its pads to **Identify**, **Dump** (save 128 KB flash backup), and **Flash** sensors. It also keeps up to 64 dumps in its own flash (**Cached dumps**). A new dump never replaces one that was not exported: when all 64 are such dumps, export and clear them first.
 
 ---
 
