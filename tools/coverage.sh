@@ -60,6 +60,7 @@ bins=(
     "$BUILD/test_http_auth"
     "$BUILD/test_mdns"
     "$BUILD/test_history"
+    "$BUILD/test_dump_store"
     "$BUILD/ows-relay"
     "$BUILD/ows-sbl"
     "$BUILD/ows-gwsync"

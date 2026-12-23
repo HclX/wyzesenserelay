@@ -9,6 +9,7 @@
 
 #include "driver/gpio.h"
 #include "driver/uart.h"
+#include "dump_store.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
@@ -27,25 +28,12 @@
 
 #define SBL_UART UART_NUM_2
 
-// Inactive OTA partition (1.5 MB = 0x180000 = 384 x 4 KB sectors) layout:
-//   0x00000..0x1FFFF  (32 sectors = 128 KB): Staging region for target firmware (pages 0-29)
-//   0x20000..0x5FFFF  (64 sectors = 256 KB): 64 sensor dump manifests (1 sector each: header + 1 KB FCFG1 + exported flag)
-//   0x60000..0x17FFFF (288 sectors = 1152 KB): Content-addressed 4 KB page pool (SHA-256 deduped; all-FF pages use 0 sectors)
+// The inactive OTA partition holds the staged firmware, and after it the dump store (station/dump_store.h).
 #define STAGE_OFF            0x00000u
 #define STAGE_SIZE           0x20000u
 #define STAGE_HDR_OFF        0x1E000u     // 4 KB sector inside STAGE_SIZE (pages 0-29 end at 0x1E000)
 #define STAGE_HDR_MAGIC      0x47415453u  // "STAG"
 #define STAGE_HDR_VER        1u
-#define MANIFEST_BASE_OFF    0x20000u
-#define MANIFEST_SLOT_SIZE   0x1000u
-#define MANIFEST_FCFG1_OFF   0x400u
-#define MANIFEST_EXP_OFF     0x800u
-#define POOL_BASE_OFF        0x60000u
-#define POOL_SLOT_SIZE       0x1000u
-#define POOL_SLOT_BLANK      0xFFFFu      // sentinel for an all-0xFF 4 KB page (zero pool sectors used)
-#define DUMP_MANIFEST_MAGIC  0x54534143u  // "CAST"
-#define DUMP_MANIFEST_VER    2u
-#define DUMP_EXPORTED_MAGIC  0x50584501u  // "EXP\x01"
 #define BL_CONFIG_ENABLE_SBL 0xC5FE01C5u
 
 static const char *TAG = "station";
@@ -83,19 +71,6 @@ typedef struct {
 } stage_hdr_t;
 
 typedef struct {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t seq;
-    uint64_t ieee_mac;
-    uint32_t user_id;
-    uint32_t bl_config;
-    char mac[9];
-    uint8_t flags;
-    uint8_t reserved[6];
-    uint16_t page_slot[CJTAG_TOTAL_PAGES];
-} dump_manifest_t;
-
-typedef struct {
     bool valid;
     bool has_ccfg_mac;
     bool has_p29_mac;
@@ -110,16 +85,6 @@ static const esp_partition_t *page_part;
 static bool stage_erased;
 static uint8_t scratch_page[CJTAG_PAGE];
 static uint8_t fcfg1_buf[CJTAG_FCFG1_SIZE];
-
-// Persistent dump cache metadata (scanned from inactive OTA partition at boot)
-static station_dump_info_t dump_slots[STATION_DUMP_SLOTS];
-static uint32_t dump_seq_next = 1;
-static int active_dump_slot = -1;
-static bool active_dump_erased;
-static uint16_t active_dump_pages[CJTAG_TOTAL_PAGES];
-static bool pool_valid[STATION_POOL_SLOTS];
-static uint8_t pool_hash[STATION_POOL_SLOTS][16];  // 128-bit SHA-256 prefix (verified byte-for-byte on hit)
-static uint8_t pool_cmp_buf[CJTAG_PAGE];
 
 // Persistent NVS backup history ("ows_st" / "history")
 static history_t history;
@@ -298,28 +263,31 @@ static bool ensure_part(void)
     if (!page_part) {
         page_part = esp_ota_get_next_update_partition(NULL);
     }
-    return page_part && page_part->size >= POOL_BASE_OFF + STATION_POOL_SLOTS * POOL_SLOT_SIZE;
+    return page_part && page_part->size >= DUMP_STORE_END;
 }
 
-static uint32_t manifest_off(int slot)
+static bool store_read(uint32_t off, void *data, size_t len)
 {
-    return MANIFEST_BASE_OFF + (uint32_t)slot * MANIFEST_SLOT_SIZE;
+    return esp_partition_read(page_part, off, data, len) == ESP_OK;
 }
 
-static uint32_t pool_off(uint16_t pslot)
+static bool store_write(uint32_t off, const void *data, size_t len)
 {
-    return POOL_BASE_OFF + (uint32_t)pslot * POOL_SLOT_SIZE;
+    return esp_partition_write(page_part, off, data, len) == ESP_OK;
 }
 
-static bool is_all_ff_page(const uint8_t *p)
+static bool store_erase(uint32_t off, size_t len)
 {
-    for (size_t i = 0; i < CJTAG_PAGE; i++) {
-        if (p[i] != 0xFFu) {
-            return false;
-        }
-    }
-    return true;
+    return esp_partition_erase_range(page_part, off, len) == ESP_OK;
 }
+
+static void store_sha256(const uint8_t *data, size_t len, uint8_t out[32])
+{
+    (void)mbedtls_sha256(data, len, out, 0);
+}
+
+static const dump_store_io_t k_store_io = {
+    .read = store_read, .write = store_write, .erase = store_erase, .sha256 = store_sha256};
 
 static void sha256_16(const uint8_t *data, size_t len, uint8_t out16[16])
 {
@@ -489,17 +457,7 @@ static bool detect_read_stage_cb(void *ctx, uint32_t page_idx, uint8_t *out_4k)
 
 static bool detect_read_dump_slot_cb(void *ctx, uint32_t page_idx, uint8_t *out_4k)
 {
-    int slot = *(const int *)ctx;
-    if (slot < 0 || slot >= (int)STATION_DUMP_SLOTS || !dump_slots[slot].valid || page_idx >= CJTAG_TOTAL_PAGES ||
-        !ensure_part()) {
-        return false;
-    }
-    uint16_t ps = dump_slots[slot].page_slot[page_idx];
-    if (ps == POOL_SLOT_BLANK) {
-        memset(out_4k, 0xFF, CJTAG_PAGE);
-        return true;
-    }
-    return ps < STATION_POOL_SLOTS && esp_partition_read(page_part, pool_off(ps), out_4k, CJTAG_PAGE) == ESP_OK;
+    return dump_store_read_page(*(const int *)ctx, page_idx, out_4k);
 }
 
 static bool detect_read_cjtag_cb(void *ctx, uint32_t page_idx, uint8_t *out_4k)
@@ -512,238 +470,31 @@ static bool detect_read_sbl_cb(void *ctx, uint32_t page_idx, uint8_t *out_4k)
     return sbl_read_memory((sbl_t *)ctx, page_idx * CJTAG_PAGE, out_4k, CJTAG_PAGE);
 }
 
-static void pool_gc_locked(void)
+// What firmware a stored dump holds (kept in its slot, not in the flash).
+static void dump_slot_detect(int slot)
 {
-    bool ref[STATION_POOL_SLOTS] = {0};
-    for (int i = 0; i < (int)STATION_DUMP_SLOTS; i++) {
-        if (!dump_slots[i].valid) {
-            continue;
-        }
-        for (uint32_t p = 0; p < CJTAG_TOTAL_PAGES; p++) {
-            uint16_t ps = dump_slots[i].page_slot[p];
-            if (ps < STATION_POOL_SLOTS) {
-                ref[ps] = true;
-            }
-        }
+    station_dump_info_t *d = dump_store_slot(slot);
+    if (d) {
+        detect_firmware_info(detect_read_dump_slot_cb, &slot, d->model, sizeof d->model, d->fw_info, sizeof d->fw_info,
+                             NULL, 0);
     }
-    if (active_dump_slot >= 0) {
-        for (uint32_t p = 0; p < CJTAG_TOTAL_PAGES; p++) {
-            if ((pages_done_mask & (1u << p)) != 0) {
-                uint16_t ps = active_dump_pages[p];
-                if (ps < STATION_POOL_SLOTS) {
-                    ref[ps] = true;
-                }
-            }
-        }
-    }
-    for (uint32_t i = 0; i < STATION_POOL_SLOTS; i++) {
-        if (!ref[i]) {
-            pool_valid[i] = false;
-        }
-    }
-}
-
-static uint32_t pool_used_count_locked(void)
-{
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < STATION_POOL_SLOTS; i++) {
-        if (pool_valid[i]) {
-            n++;
-        }
-    }
-    return n;
 }
 
 static void dump_slots_scan(void)
 {
-    memset(dump_slots, 0, sizeof dump_slots);
-    memset(pool_valid, 0, sizeof pool_valid);
-    dump_seq_next = 1;
     if (!ensure_part()) {
         return;
     }
-    bool ref[STATION_POOL_SLOTS] = {0};
+    dump_store_open(&k_store_io);
     for (int i = 0; i < (int)STATION_DUMP_SLOTS; i++) {
-        dump_manifest_t hdr = {0};
-        uint32_t exp_magic = 0;
-        if (esp_partition_read(page_part, manifest_off(i), &hdr, sizeof hdr) != ESP_OK) {
-            continue;
-        }
-        if (hdr.magic != DUMP_MANIFEST_MAGIC || hdr.version != DUMP_MANIFEST_VER) {
-            continue;
-        }
-        bool ok_refs = true;
-        for (uint32_t p = 0; p < CJTAG_TOTAL_PAGES; p++) {
-            if (hdr.page_slot[p] != POOL_SLOT_BLANK && hdr.page_slot[p] >= STATION_POOL_SLOTS) {
-                ok_refs = false;
-                break;
-            }
-        }
-        if (!ok_refs) {
-            continue;
-        }
-        (void)esp_partition_read(page_part, manifest_off(i) + MANIFEST_EXP_OFF, &exp_magic, sizeof exp_magic);
-        dump_slots[i].valid = true;
-        dump_slots[i].exported = (exp_magic == DUMP_EXPORTED_MAGIC);
-        dump_slots[i].seq = hdr.seq;
-        dump_slots[i].ieee_mac = hdr.ieee_mac;
-        dump_slots[i].user_id = hdr.user_id;
-        dump_slots[i].bl_config = hdr.bl_config;
-        memcpy(dump_slots[i].mac, hdr.mac, 8);
-        dump_slots[i].mac[8] = '\0';
-        memcpy(dump_slots[i].page_slot, hdr.page_slot, sizeof hdr.page_slot);
-        for (uint32_t p = 0; p < CJTAG_TOTAL_PAGES; p++) {
-            if (hdr.page_slot[p] < STATION_POOL_SLOTS) {
-                ref[hdr.page_slot[p]] = true;
-            }
-        }
-        if (hdr.seq >= dump_seq_next) {
-            dump_seq_next = hdr.seq + 1;
-        }
-    }
-    for (uint32_t i = 0; i < STATION_POOL_SLOTS; i++) {
-        if (ref[i] && esp_partition_read(page_part, pool_off((uint16_t)i), pool_cmp_buf, CJTAG_PAGE) == ESP_OK) {
-            sha256_16(pool_cmp_buf, CJTAG_PAGE, pool_hash[i]);
-            pool_valid[i] = true;
-        }
-    }
-    for (int i = 0; i < (int)STATION_DUMP_SLOTS; i++) {
-        if (dump_slots[i].valid) {
-            detect_firmware_info(detect_read_dump_slot_cb, &i, dump_slots[i].model, sizeof dump_slots[i].model,
-                                 dump_slots[i].fw_info, sizeof dump_slots[i].fw_info, NULL, 0);
-        }
+        dump_slot_detect(i);
     }
 }
 
-static int find_dump_slot(uint64_t ieee_mac, const char *mac)
+static bool dump_slot_write_page(uint32_t page_idx, const uint8_t *in_4k)
 {
-    int best = -1;
-    uint32_t best_seq = 0;
-    bool has_mac = mac && strlen(mac) == 8;
-    for (int i = 0; i < (int)STATION_DUMP_SLOTS; i++) {
-        if (!dump_slots[i].valid) {
-            continue;
-        }
-        bool match =
-            (ieee_mac != 0 && dump_slots[i].ieee_mac == ieee_mac) || (has_mac && strcmp(dump_slots[i].mac, mac) == 0);
-        if (match && (best < 0 || dump_slots[i].seq > best_seq)) {
-            best = i;
-            best_seq = dump_slots[i].seq;
-        }
-    }
-    return best;
-}
-
-static int latest_dump_slot_locked(void)
-{
-    int best = -1;
-    uint32_t best_seq = 0;
-    for (int i = 0; i < (int)STATION_DUMP_SLOTS; i++) {
-        if (dump_slots[i].valid && (best < 0 || dump_slots[i].seq > best_seq)) {
-            best = i;
-            best_seq = dump_slots[i].seq;
-        }
-    }
-    return best;
-}
-
-static int alloc_dump_slot_locked(uint64_t ieee_mac)
-{
-    if (ieee_mac != 0) {
-        for (int i = 0; i < (int)STATION_DUMP_SLOTS; i++) {
-            if (dump_slots[i].valid && dump_slots[i].ieee_mac == ieee_mac) {
-                return i;
-            }
-        }
-    }
-    for (int i = 0; i < (int)STATION_DUMP_SLOTS; i++) {
-        if (!dump_slots[i].valid) {
-            return i;
-        }
-    }
-    int oldest = -1;
-    uint32_t oldest_seq = 0xFFFFFFFFu;
-    for (int i = 0; i < (int)STATION_DUMP_SLOTS; i++) {
-        if (dump_slots[i].valid && dump_slots[i].exported && dump_slots[i].seq < oldest_seq) {
-            oldest = i;
-            oldest_seq = dump_slots[i].seq;
-        }
-    }
-    return oldest;  // -1 if all 64 manifest slots hold unexported dumps
-}
-
-static bool erase_dump_slot(int slot)
-{
-    if (slot < 0 || slot >= (int)STATION_DUMP_SLOTS || !ensure_part()) {
-        return false;
-    }
-    dump_slots[slot].valid = false;
-    dump_slots[slot].exported = false;
-    for (uint32_t p = 0; p < CJTAG_TOTAL_PAGES; p++) {
-        active_dump_pages[p] = POOL_SLOT_BLANK;
-    }
-    bool ok = esp_partition_erase_range(page_part, manifest_off(slot), MANIFEST_SLOT_SIZE) == ESP_OK;
-    pool_gc_locked();
-    return ok;
-}
-
-static bool pool_store_page_locked(const uint8_t *in_4k, uint16_t *pslot_out)
-{
-    if (!ensure_part()) {
-        return false;
-    }
-    if (is_all_ff_page(in_4k)) {
-        *pslot_out = POOL_SLOT_BLANK;
-        return true;
-    }
-    uint8_t h16[16];
-    sha256_16(in_4k, CJTAG_PAGE, h16);
-    for (uint32_t i = 0; i < STATION_POOL_SLOTS; i++) {
-        if (pool_valid[i] && memcmp(pool_hash[i], h16, 16) == 0) {
-            if (esp_partition_read(page_part, pool_off((uint16_t)i), pool_cmp_buf, CJTAG_PAGE) == ESP_OK &&
-                memcmp(pool_cmp_buf, in_4k, CJTAG_PAGE) == 0) {
-                *pslot_out = (uint16_t)i;
-                return true;  // content-addressed deduplication hit!
-            }
-        }
-    }
-    int free_idx = -1;
-    for (int pass = 0; pass < 2 && free_idx < 0; pass++) {
-        if (pass == 1) {
-            pool_gc_locked();
-        }
-        for (uint32_t i = 0; i < STATION_POOL_SLOTS; i++) {
-            if (!pool_valid[i]) {
-                free_idx = (int)i;
-                break;
-            }
-        }
-    }
-    if (free_idx < 0) {
-        return false;  // page pool full (all 288 sectors referenced)
-    }
-    uint32_t off = pool_off((uint16_t)free_idx);
-    if (esp_partition_erase_range(page_part, off, POOL_SLOT_SIZE) != ESP_OK ||
-        esp_partition_write(page_part, off, in_4k, CJTAG_PAGE) != ESP_OK) {
-        return false;
-    }
-    memcpy(pool_hash[free_idx], h16, 16);
-    pool_valid[free_idx] = true;
-    *pslot_out = (uint16_t)free_idx;
-    return true;
-}
-
-static bool dump_slot_write_page(int slot, uint32_t page_idx, const uint8_t *in_4k)
-{
-    if (slot < 0 || slot >= (int)STATION_DUMP_SLOTS || page_idx >= CJTAG_TOTAL_PAGES) {
-        return false;
-    }
     xSemaphoreTake(lock, portMAX_DELAY);
-    uint16_t ps = POOL_SLOT_BLANK;
-    bool ok = pool_store_page_locked(in_4k, &ps);
-    if (ok) {
-        active_dump_pages[page_idx] = ps;
-    }
+    bool ok = dump_store_write_page(page_idx, in_4k);
     xSemaphoreGive(lock);
     return ok;
 }
@@ -751,37 +502,10 @@ static bool dump_slot_write_page(int slot, uint32_t page_idx, const uint8_t *in_
 static bool dump_slot_commit(int slot, uint64_t ieee_mac, uint32_t user_id, uint32_t bl_config, const char *mac,
                              const uint8_t *fcfg1_1k, uint8_t flags)
 {
-    if (slot < 0 || slot >= (int)STATION_DUMP_SLOTS || !ensure_part()) {
+    if (!dump_store_commit(ieee_mac, user_id, bl_config, mac, fcfg1_1k, flags)) {
         return false;
     }
-    uint32_t off = manifest_off(slot);
-    if (esp_partition_write(page_part, off + MANIFEST_FCFG1_OFF, fcfg1_1k, CJTAG_FCFG1_SIZE) != ESP_OK) {
-        return false;
-    }
-    dump_manifest_t hdr = {0};
-    hdr.magic = DUMP_MANIFEST_MAGIC;
-    hdr.version = DUMP_MANIFEST_VER;
-    hdr.seq = dump_seq_next++;
-    hdr.ieee_mac = ieee_mac;
-    hdr.user_id = user_id;
-    hdr.bl_config = bl_config;
-    memcpy(hdr.mac, mac, 8);
-    hdr.mac[8] = '\0';
-    hdr.flags = flags;
-    memcpy(hdr.page_slot, active_dump_pages, sizeof hdr.page_slot);
-    if (esp_partition_write(page_part, off, &hdr, sizeof hdr) != ESP_OK) {
-        return false;
-    }
-    dump_slots[slot].valid = true;
-    dump_slots[slot].exported = false;
-    dump_slots[slot].seq = hdr.seq;
-    dump_slots[slot].ieee_mac = ieee_mac;
-    dump_slots[slot].user_id = user_id;
-    dump_slots[slot].bl_config = bl_config;
-    memcpy(dump_slots[slot].mac, hdr.mac, 9);
-    memcpy(dump_slots[slot].page_slot, hdr.page_slot, sizeof hdr.page_slot);
-    detect_firmware_info(detect_read_dump_slot_cb, &slot, dump_slots[slot].model, sizeof dump_slots[slot].model,
-                         dump_slots[slot].fw_info, sizeof dump_slots[slot].fw_info, NULL, 0);
+    dump_slot_detect(slot);
     return true;
 }
 
@@ -863,12 +587,12 @@ static void update_health_locked(bool has_ccfg_mac, bool has_p29_mac, bool ccfg_
     active_health.ccfg_mac_blank = ccfg_mac_blank;
     active_health.sbl_state = classify_sbl_state(bl_config);
     active_health.in_history = history_contains(&history, ieee_mac, mac);
-    active_health.cached_slot = find_dump_slot(ieee_mac, mac);
+    active_health.cached_slot = dump_store_find(ieee_mac, mac);
 }
 
 static bool sensor_is_backed_up_locked(uint64_t ieee_mac, const char *mac)
 {
-    return history_contains(&history, ieee_mac, mac) || find_dump_slot(ieee_mac, mac) >= 0;
+    return history_contains(&history, ieee_mac, mac) || dump_store_find(ieee_mac, mac) >= 0;
 }
 
 // --- cJTAG GPIO callbacks ---
@@ -1253,7 +977,7 @@ static bool probe_with_polarity(cjtag_t *cj, esp_pin_ctx_t *pctx, int pin_a, int
     return false;
 }
 
-// Helper: dump all 32 pages + FCFG1 over cJTAG into active_dump_slot (resumable on slip)
+// Helper: dump all 32 pages + FCFG1 over cJTAG into the active dump's slot (resumable on slip)
 static bool cjtag_do_dump(cjtag_t *cj, int slot, char *nv_diag, size_t nv_diag_cap)
 {
     nv_diag[0] = '\0';
@@ -1277,7 +1001,7 @@ static bool cjtag_do_dump(cjtag_t *cj, int slot, char *nv_diag, size_t nv_diag_c
             flags |= 2u;
             ok = true;
         }
-        if (!ok || !dump_slot_write_page(slot, p, scratch_page)) {
+        if (!ok || !dump_slot_write_page(p, scratch_page)) {
             return false;
         }
         xSemaphoreTake(lock, portMAX_DELAY);
@@ -1292,8 +1016,6 @@ static bool cjtag_do_dump(cjtag_t *cj, int slot, char *nv_diag, size_t nv_diag_c
     xSemaphoreTake(lock, portMAX_DELAY);
     bool committed = dump_slot_commit(slot, cj->ieee_mac, cj->user_id, cj->bl_config, cj->mac, fcfg1_buf, flags);
     if (committed) {
-        active_dump_slot = -1;
-        active_dump_erased = false;
         update_health_locked(cj->has_ccfg_mac, cj->has_p29_mac, cj->ccfg_mac_blank, cj->bl_config, cj->ieee_mac,
                              cj->mac);
     }
@@ -1370,8 +1092,7 @@ static void reset_session_for_next_locked(void)
     total_pages_target = CJTAG_TOTAL_PAGES;
     current_page = 0;
     slip_count = 0;
-    active_dump_slot = -1;
-    active_dump_erased = false;
+    dump_store_abandon();
     run_phase = PHASE_NONE;
     active_mac[0] = '\0';
     active_ieee_mac = 0;
@@ -1468,10 +1189,10 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
 
     int slot = -1;
     if (need_dump) {
-        if (state == STATE_SLIPPED && active_dump_slot >= 0 && active_dump_erased) {
-            slot = active_dump_slot;
+        if (state == STATE_SLIPPED && dump_store_active() >= 0) {
+            slot = dump_store_active();
         } else {
-            slot = alloc_dump_slot_locked(cj->ieee_mac);
+            slot = dump_store_alloc(cj->ieee_mac);
             if (slot < 0) {
                 state = STATE_ERROR;
                 snprintf(status_msg, sizeof status_msg,
@@ -1483,7 +1204,7 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
                 restore_idle_power();
                 return;
             }
-            if (!erase_dump_slot(slot)) {
+            if (!dump_store_begin(slot)) {
                 state = STATE_ERROR;
                 snprintf(status_msg, sizeof status_msg, "failed to erase dump cache slot %d", slot);
                 xSemaphoreGive(lock);
@@ -1492,8 +1213,6 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
                 restore_idle_power();
                 return;
             }
-            active_dump_slot = slot;
-            active_dump_erased = true;
             pages_done_mask = 0;
             pages_done_count = 0;
             total_pages_target = CJTAG_TOTAL_PAGES;
@@ -1866,10 +1585,10 @@ static void run_sbl_session(const sblprobe_result_t *map)
 
     int slot = -1;
     if (need_dump) {
-        if (state == STATE_SLIPPED && active_dump_slot >= 0 && active_dump_erased) {
-            slot = active_dump_slot;
+        if (state == STATE_SLIPPED && dump_store_active() >= 0) {
+            slot = dump_store_active();
         } else {
-            slot = alloc_dump_slot_locked(ieee_mac);
+            slot = dump_store_alloc(ieee_mac);
             if (slot < 0) {
                 task_busy = false;
                 state = STATE_ERROR;
@@ -1881,7 +1600,7 @@ static void run_sbl_session(const sblprobe_result_t *map)
                 restore_idle_power();
                 return;
             }
-            if (!erase_dump_slot(slot)) {
+            if (!dump_store_begin(slot)) {
                 task_busy = false;
                 state = STATE_ERROR;
                 snprintf(status_msg, sizeof status_msg, "failed to erase dump cache slot %d", slot);
@@ -1890,8 +1609,6 @@ static void run_sbl_session(const sblprobe_result_t *map)
                 restore_idle_power();
                 return;
             }
-            active_dump_slot = slot;
-            active_dump_erased = true;
             pages_done_mask = 0;
             pages_done_count = 0;
             total_pages_target = CJTAG_TOTAL_PAGES;
@@ -1914,7 +1631,7 @@ static void run_sbl_session(const sblprobe_result_t *map)
     if (need_dump) {
         // Save page 31 (already in scratch_page) + FCFG1
         if ((pages_done_mask & (1u << CJTAG_CCFG_PAGE_IDX)) == 0) {
-            if (!dump_slot_write_page(slot, CJTAG_CCFG_PAGE_IDX, scratch_page)) {
+            if (!dump_slot_write_page(CJTAG_CCFG_PAGE_IDX, scratch_page)) {
                 ok = false;
             } else {
                 xSemaphoreTake(lock, portMAX_DELAY);
@@ -1935,7 +1652,7 @@ static void run_sbl_session(const sblprobe_result_t *map)
                 continue;
             }
             current_page = p;
-            if (!sbl_dump_page(&sbl, p, scratch_page) || !dump_slot_write_page(slot, p, scratch_page)) {
+            if (!sbl_dump_page(&sbl, p, scratch_page) || !dump_slot_write_page(p, scratch_page)) {
                 ok = false;
                 break;
             }
@@ -1952,8 +1669,6 @@ static void run_sbl_session(const sblprobe_result_t *map)
             xSemaphoreTake(lock, portMAX_DELAY);
             ok = dump_slot_commit(slot, ieee_mac, user_id, bl_config, found_mac, fcfg1_buf, has_ccfg_mac ? 1u : 0u);
             if (ok) {
-                active_dump_slot = -1;
-                active_dump_erased = false;
                 update_health_locked(has_ccfg_mac, has_p29_mac, ccfg_mac_blank, bl_config, ieee_mac, found_mac);
             }
             xSemaphoreGive(lock);
@@ -2709,8 +2424,7 @@ bool cjtag_task_arm_provision(cjtag_transport_t transport, bool auto_fix, bool f
     total_pages_target = CJTAG_TOTAL_PAGES;
     current_page = 0;
     slip_count = 0;
-    active_dump_slot = -1;
-    active_dump_erased = false;
+    dump_store_abandon();
     run_phase = PHASE_NONE;
     active_mac[0] = '\0';
     active_ieee_mac = 0;
@@ -2767,8 +2481,7 @@ bool cjtag_task_arm_repair(const char *target_mac, bool enable_sbl, bool flash_a
     total_pages_target = 1;
     current_page = 0;
     slip_count = 0;
-    active_dump_slot = -1;
-    active_dump_erased = false;
+    dump_store_abandon();
     run_phase = PHASE_NONE;
     active_mac[0] = '\0';
     active_ieee_mac = 0;
@@ -2804,8 +2517,7 @@ bool cjtag_task_arm(cjtag_mode_t new_mode, cjtag_transport_t transport, char *ms
         release_cjtag_pins(cfg_pin_a, cfg_pin_b);
         release_sbl_pins(false);
         restore_idle_power();
-        active_dump_slot = -1;
-        active_dump_erased = false;
+        dump_store_abandon();
         snprintf(status_msg, sizeof status_msg, "Disarmed.");
         snprintf(msg, msg_cap, "%s", status_msg);
         xSemaphoreGive(lock);
@@ -2825,8 +2537,7 @@ bool cjtag_task_arm(cjtag_mode_t new_mode, cjtag_transport_t transport, char *ms
     touch_streak = 0;
     need_lift = false;
     clear_await_detach_locked();
-    active_dump_slot = -1;
-    active_dump_erased = false;
+    dump_store_abandon();
     run_phase = PHASE_NONE;
     if (new_mode == CJTAG_MODE_IDENTIFY && transport != CJTAG_TRANSPORT_WS) {
         identified = false;
@@ -2909,7 +2620,7 @@ int cjtag_task_latest_dump_slot(void)
         return -1;
     }
     xSemaphoreTake(lock, portMAX_DELAY);
-    int s = latest_dump_slot_locked();
+    int s = dump_store_latest();
     xSemaphoreGive(lock);
     return s;
 }
@@ -2921,14 +2632,14 @@ bool cjtag_task_get_dump_slot_info(int slot, station_dump_info_t *out)
     }
     xSemaphoreTake(lock, portMAX_DELAY);
     if (slot < 0) {
-        slot = latest_dump_slot_locked();
+        slot = dump_store_latest();
     }
-    bool ok = slot >= 0 && slot < (int)STATION_DUMP_SLOTS && dump_slots[slot].valid;
-    if (ok) {
-        *out = dump_slots[slot];
+    const station_dump_info_t *d = dump_store_slot(slot);
+    if (d) {
+        *out = *d;
     }
     xSemaphoreGive(lock);
-    return ok;
+    return d != NULL;
 }
 
 bool cjtag_task_get_dump_slot_page(int slot, uint32_t page_idx, uint8_t *out_4k)
@@ -2938,18 +2649,9 @@ bool cjtag_task_get_dump_slot_page(int slot, uint32_t page_idx, uint8_t *out_4k)
     }
     xSemaphoreTake(lock, portMAX_DELAY);
     if (slot < 0) {
-        slot = latest_dump_slot_locked();
+        slot = dump_store_latest();
     }
-    bool ok = false;
-    if (slot >= 0 && slot < (int)STATION_DUMP_SLOTS && dump_slots[slot].valid && ensure_part()) {
-        uint16_t ps = dump_slots[slot].page_slot[page_idx];
-        if (ps == POOL_SLOT_BLANK) {
-            memset(out_4k, 0xFF, CJTAG_PAGE);
-            ok = true;
-        } else if (ps < STATION_POOL_SLOTS) {
-            ok = esp_partition_read(page_part, pool_off(ps), out_4k, CJTAG_PAGE) == ESP_OK;
-        }
-    }
+    bool ok = dump_store_read_page(slot, page_idx, out_4k);
     xSemaphoreGive(lock);
     return ok;
 }
@@ -2961,11 +2663,9 @@ bool cjtag_task_get_dump_slot_fcfg1(int slot, uint8_t *out_1k)
     }
     xSemaphoreTake(lock, portMAX_DELAY);
     if (slot < 0) {
-        slot = latest_dump_slot_locked();
+        slot = dump_store_latest();
     }
-    bool ok =
-        slot >= 0 && slot < (int)STATION_DUMP_SLOTS && dump_slots[slot].valid && ensure_part() &&
-        esp_partition_read(page_part, manifest_off(slot) + MANIFEST_FCFG1_OFF, out_1k, CJTAG_FCFG1_SIZE) == ESP_OK;
+    bool ok = dump_store_read_fcfg1(slot, out_1k);
     xSemaphoreGive(lock);
     return ok;
 }
@@ -2977,20 +2677,15 @@ void cjtag_task_note_slot_exported(int slot)
     }
     xSemaphoreTake(lock, portMAX_DELAY);
     if (slot < 0) {
-        slot = latest_dump_slot_locked();
+        slot = dump_store_latest();
     }
-    if (slot >= 0 && slot < (int)STATION_DUMP_SLOTS && dump_slots[slot].valid) {
-        if (!dump_slots[slot].exported && ensure_part()) {
-            uint32_t exp_magic = DUMP_EXPORTED_MAGIC;
-            if (esp_partition_write(page_part, manifest_off(slot) + MANIFEST_EXP_OFF, &exp_magic, sizeof exp_magic) ==
-                ESP_OK) {
-                dump_slots[slot].exported = true;
-            }
-        }
-        if (history_record(&history, dump_slots[slot].ieee_mac, dump_slots[slot].mac)) {
+    const station_dump_info_t *d = dump_store_slot(slot);
+    if (d) {
+        (void)dump_store_mark_exported(slot);
+        if (history_record(&history, d->ieee_mac, d->mac)) {
             history_save();
         }
-        if (active_health.valid && active_ieee_mac == dump_slots[slot].ieee_mac) {
+        if (active_health.valid && active_ieee_mac == d->ieee_mac) {
             active_health.in_history = true;
         }
     }
@@ -3010,14 +2705,13 @@ bool cjtag_task_clear_dumps(bool only_exported, char *msg, size_t msg_cap)
     }
     int cleared = 0;
     for (int i = 0; i < (int)STATION_DUMP_SLOTS; i++) {
-        if (dump_slots[i].valid && (!only_exported || dump_slots[i].exported)) {
-            if (erase_dump_slot(i)) {
-                cleared++;
-            }
+        const station_dump_info_t *d = dump_store_slot(i);
+        if (d && (!only_exported || d->exported) && dump_store_erase(i)) {
+            cleared++;
         }
     }
     if (active_health.valid) {
-        active_health.cached_slot = find_dump_slot(active_ieee_mac, active_mac);
+        active_health.cached_slot = dump_store_find(active_ieee_mac, active_mac);
     }
     snprintf(msg, msg_cap, "Cleared %d cached dump slot(s).", cleared);
     xSemaphoreGive(lock);
@@ -3032,7 +2726,8 @@ int cjtag_task_unexported_count(void)
     xSemaphoreTake(lock, portMAX_DELAY);
     int n = 0;
     for (int i = 0; i < (int)STATION_DUMP_SLOTS; i++) {
-        if (dump_slots[i].valid && !dump_slots[i].exported) {
+        const station_dump_info_t *d = dump_store_slot(i);
+        if (d && !d->exported) {
             n++;
         }
     }
@@ -3060,8 +2755,8 @@ const char *cjtag_task_mac(void)
     if (active_mac[0]) {
         return active_mac;
     }
-    int s = latest_dump_slot_locked();
-    return s >= 0 && dump_slots[s].mac[0] ? dump_slots[s].mac : "UNKNOWN";
+    const station_dump_info_t *d = dump_store_slot(dump_store_latest());
+    return d && d->mac[0] ? d->mac : "UNKNOWN";
 }
 
 // --- Persistent NVS history API ---
@@ -3135,7 +2830,7 @@ size_t cjtag_task_json(char *out, size_t cap)
     int r_gpio = (have_sbl_map && saved_sbl_map.r_pad >= 0) ? cfg_sbl_pins[saved_sbl_map.r_pad] : -1;
     int t_gpio = (have_sbl_map && saved_sbl_map.t_pad >= 0) ? cfg_sbl_pins[saved_sbl_map.t_pad] : -1;
     int bd_gpio = (have_sbl_map && saved_sbl_map.backdoor_pad >= 0) ? cfg_sbl_pins[saved_sbl_map.backdoor_pad] : -1;
-    int latest = latest_dump_slot_locked();
+    int latest = dump_store_latest();
     const char *mac_src = !active_health.valid           ? "unknown"
                           : active_health.has_ccfg_mac   ? "ccfg"
                           : active_health.has_p29_mac    ? "page29"
@@ -3173,24 +2868,25 @@ size_t cjtag_task_json(char *out, size_t cap)
         latest >= 0 ? "true" : "false", latest >= 0 ? "true" : "false", latest, (unsigned)staged_bytes, staged_pages,
         staged_wipe_nv ? "true" : "false", sname_js, smodel_js, identified ? "true" : "false",
         act_tr_names[id_transport], id_tck, id_tms, (unsigned)history.count, (unsigned)STATION_DUMP_SLOTS,
-        pool_used_count_locked(), (unsigned)STATION_POOL_SLOTS, active_health.valid ? "true" : "false", mac_src,
+        dump_store_pool_used(), (unsigned)STATION_POOL_SLOTS, active_health.valid ? "true" : "false", mac_src,
         active_health.ccfg_mac_blank ? "true" : "false", sbl_st_names[active_health.sbl_state],
         backed_up ? "true" : "false", active_health.in_history ? "true" : "false", active_health.cached_slot, amodel_js,
         afw_js, ap0_js);
 
     bool first = true;
     for (int i = 0; i < (int)STATION_DUMP_SLOTS && n + 160 < cap; i++) {
-        if (!dump_slots[i].valid) {
+        const station_dump_info_t *d = dump_store_slot(i);
+        if (!d) {
             continue;
         }
         char dm_js[32], dfw_js[48];
-        json_str(dm_js, sizeof dm_js, dump_slots[i].model);
-        json_str(dfw_js, sizeof dfw_js, dump_slots[i].fw_info);
+        json_str(dm_js, sizeof dm_js, d->model);
+        json_str(dfw_js, sizeof dfw_js, d->fw_info);
         n += (size_t)snprintf(out + n, cap - n,
                               "%s{\"slot\":%d,\"mac\":\"%s\",\"ieee_mac\":\"%016" PRIX64
                               "\",\"model\":%s,\"fw_info\":%s,\"exported\":%s,\"seq\":%" PRIu32 "}",
-                              first ? "" : ",", i, dump_slots[i].mac, dump_slots[i].ieee_mac, dm_js, dfw_js,
-                              dump_slots[i].exported ? "true" : "false", dump_slots[i].seq);
+                              first ? "" : ",", i, d->mac, d->ieee_mac, dm_js, dfw_js, d->exported ? "true" : "false",
+                              d->seq);
         first = false;
     }
     n += (size_t)snprintf(out + n, cap - n, "],\"msg\":%s}", msg_js);

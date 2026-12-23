@@ -104,9 +104,9 @@ target_compile_options(test_rig PRIVATE -Wall -Wextra -Werror -O2 -fsanitize=add
 target_link_options(test_rig PRIVATE -fsanitize=address,undefined)
 add_test(NAME rig COMMAND test_rig)
 
-# the station's logic without ESP-IDF (station/, #36): the history of backed-up sensors
-add_library(ows_station STATIC station/history.c)
-target_include_directories(ows_station PUBLIC station)
+# the station's logic without ESP-IDF (station/, #36): the history of backed-up sensors, the store of their dumps
+add_library(ows_station STATIC station/history.c station/dump_store.c)
+target_include_directories(ows_station PUBLIC station contact)
 target_compile_options(ows_station PRIVATE -Wall -Wextra -Werror)
 
 add_executable(test_history host/test_history.c)
@@ -114,3 +114,9 @@ target_link_libraries(test_history PRIVATE ows_station)
 target_compile_options(test_history PRIVATE -Wall -Wextra -Werror -fsanitize=address,undefined)
 target_link_options(test_history PRIVATE -fsanitize=address,undefined)
 add_test(NAME history COMMAND test_history)
+
+add_executable(test_dump_store host/test_dump_store.c)
+target_link_libraries(test_dump_store PRIVATE ows_station ows_contact)  # ows_contact: its SHA-256
+target_compile_options(test_dump_store PRIVATE -Wall -Wextra -Werror -fsanitize=address,undefined)
+target_link_options(test_dump_store PRIVATE -fsanitize=address,undefined)
+add_test(NAME dump_store COMMAND test_dump_store)

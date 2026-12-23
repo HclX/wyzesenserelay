@@ -10,9 +10,9 @@ Technical architecture, hardware design constraints, flash/CCFG safety rules, an
 | `relay/` | Portable C11 UART ↔ WebSocket frame relay (`relay.c`), POSIX/lwIP TCP socket adapter (`sock_posix.c`), and outage ring buffer (`buffer.c`). |
 | `contact/` | Portable C11 CC1310 2-pin cJTAG IEEE 1149.7 OSCAN1 flash programmer (`cjtag.c`), ROM serial bootloader client (`sbl.c`, including `sbl_stream_*`), startup gateway sync (`gwsync.c`), stock gateway partition packer/verifier (`stock_image.c`), and live NV export/import (`gwnv.c`). |
 | `web/` | Portable C11 HTTP Basic/Bearer auth (`http_auth.c`), streaming `multipart/form-data` parser (`multipart.c`), mDNS responder (`mdns_pkt.c`), and single-file Web UI (`web/index.html`). |
-| `station/` | Portable C11 parts of the provisioning station: the history of backed-up sensors, its JSON and its import (`history.c`). |
+| `station/` | Portable C11 parts of the provisioning station: the history of backed-up sensors, its JSON and its import (`history.c`), and the store of 64 dumps with their common page pool in the inactive OTA partition (`dump_store.c`). |
 | `rig/` | Portable C11 contact test-rig signal controller (`rig.c`). |
-| `host/` | Native Linux host CLIs (`ows-relay`, `ows-sbl`, `ows-gwsync`) and unit test binaries (`test_relay`, `test_buffer`, `test_cjtag`, `test_sblprobe`, `test_gwnv`, `test_stock_image`, `test_multipart`, `test_http_auth`, `test_mdns`, `test_rig`, `test_history`). |
+| `host/` | Native Linux host CLIs (`ows-relay`, `ows-sbl`, `ows-gwsync`) and unit test binaries (`test_relay`, `test_buffer`, `test_cjtag`, `test_sblprobe`, `test_gwnv`, `test_stock_image`, `test_multipart`, `test_http_auth`, `test_mdns`, `test_rig`, `test_history`, `test_dump_store`). |
 | `idf/` | ESP-IDF v5.5.6 firmware for ESP32-S3 and classic ESP32 (`idf/main/pins.h`, `idf/main/web.c`, `idf/partitions.csv`). |
 | `esp8266/` | PlatformIO Arduino firmware (`d1_mini` / NodeMCU) wrapping the same portable `relay/`, `contact/`, `web/`, and `common/` cores. |
 | `firmware/` | Embedded CC1310 OpenWyzeSense gateway firmware (`gateway-contact-v1-app.bin`). |

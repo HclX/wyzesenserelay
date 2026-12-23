@@ -9,9 +9,7 @@
 #include <stdint.h>
 
 #include "cjtag.h"
-
-#define STATION_DUMP_SLOTS 64u
-#define STATION_POOL_SLOTS 288u
+#include "dump_store.h"
 
 typedef enum {
     CJTAG_MODE_NONE = 0,
@@ -30,19 +28,6 @@ typedef enum {
     CJTAG_TRANSPORT_SBL2 = 3,  // SBL with two hand-held probes on the sensor's TX/RX (R, T wires), + and - clipped
     CJTAG_TRANSPORT_WS = 4,    // after T/R: probe 1 on T (or R), probe 2 on a pad: is that pad S (reset) or W
 } cjtag_transport_t;
-
-typedef struct {
-    bool valid;
-    bool exported;
-    uint32_t seq;
-    uint64_t ieee_mac;
-    uint32_t user_id;
-    uint32_t bl_config;
-    char mac[9];
-    char model[16];
-    char fw_info[32];
-    uint16_t page_slot[CJTAG_TOTAL_PAGES];
-} station_dump_info_t;
 
 void cjtag_task_start(void);
 
