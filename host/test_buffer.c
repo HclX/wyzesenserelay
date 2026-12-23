@@ -1,6 +1,7 @@
 // Native tests of the outage buffer (esp32/relay/buffer.c) around the relay, with a fake socket and UART: alarms ACKed
 // and queued while down (nothing else), sent after the reconnect and the handshake delay, their server ACKs kept from
-// the gateway, other server packets passed on, alarms passed straight through while up, the oldest dropped when full.
+// the gateway, other server packets passed on, alarms passed straight through while up, the oldest dropped when full;
+// an alarm sent into a connection that turns out to be dead is sent again on the next one (#32).
 #include <stdio.h>
 #include <string.h>
 
@@ -129,6 +130,209 @@ static size_t to_server(uint8_t *out)
     return n;
 }
 
+static unsigned waiting(void)  // kept and not sent yet
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < buf.count; i++) {
+        n += !buf.queue[i].sent;
+    }
+    return n;
+}
+
+static void start(relay_t *r, uint32_t now)  // connected and past the settle time
+{
+    memset(&f, 0, sizeof f);
+    f.rnd = 3;
+    CHECK(relay_init(r, "ws://h:1/b", "d", NULL, &io));
+    buffer_init(&buf, r, real_uart, NULL);
+    handshake(r, now);
+    buffer_tick(&buf, now + BUFFER_REPLAY_AFTER);
+}
+
+// Runs the platform's loop from *now to `until`, 10 ms a step; answers the WebSocket upgrade if `accept`
+static void run(relay_t *r, uint32_t *now, uint32_t until, bool accept)
+{
+    for (; *now < until; *now += 10) {
+        relay_tick(r, *now);
+        if (accept && r->state == RELAY_HANDSHAKE) {
+            relay_on_tcp(r, (const uint8_t *)ok101, strlen(ok101), *now);
+            f.sent_len = 0;
+        }
+        buffer_tick(&buf, *now);
+    }
+}
+
+// #32: the link dies without a sign. The relay's sends go on "working" until its ping stays unanswered, up to 40 s
+// later. Every alarm of that time is ACKed to the gateway before it gives up and reaches the server once it is back.
+static void dead_link(void)
+{
+    relay_t r;
+    uint8_t a[80], got[4096], ack[16], ack2[16], l[80];
+    size_t an = 0, ackn = host_build_ack(ack, HOST_ALARM, false), ack2n = host_build_ack(ack2, HOST_ALARM2, false);
+    uint32_t now = 3010;
+    start(&r, 0);
+    run(&r, &now, 10000, false);
+    for (uint8_t k = 1; k <= 3; k++) {
+        an = alarm(a, k);
+        buffer_from_gateway(&buf, a, an, now);
+        run(&r, &now, now + BUFFER_HOST_ACK_MS, false);
+        CHECK(f.uart_len == (k - 1) * ackn);  // the server has its time
+        run(&r, &now, now + 20, false);
+        CHECK(f.uart_len == k * ackn && !memcmp(f.uart + (k - 1) * ackn, ack, ackn));  // before the gateway gives up
+    }
+    uint8_t leak[33] = {0};
+    leak[0] = 0xEA, leak[9] = 0x03;
+    size_t ln = host_build(l, HOST_ALARM2, leak, sizeof leak, true);
+    buffer_from_gateway(&buf, l, ln, now);
+    run(&r, &now, now + BUFFER_HOST_ACK_MS + 20, false);
+    CHECK(f.uart_len == 3 * ackn + ack2n && !memcmp(f.uart + 3 * ackn, ack2, ack2n));
+
+    leak[9] = 0x05;  // a keypad's: a PIN that arrives late must not count as just typed
+    ln = host_build(l, HOST_ALARM2, leak, sizeof leak, true);
+    buffer_from_gateway(&buf, l, ln, now);
+    run(&r, &now, now + BUFFER_HOST_ACK_MS + 20, false);
+    CHECK(f.uart_len == 3 * ackn + ack2n && buf.count == 4);
+    leak[9] = 0x03;
+    ln = host_build(l, HOST_ALARM2, leak, sizeof leak, true);
+
+    CHECK(r.state == RELAY_OPEN);
+    run(&r, &now, 41000, false);
+    CHECK(r.state != RELAY_OPEN && waiting() == 4 && buf.queued_total == 4 && buf.dropped_total == 0);
+    f.uart_len = 0;
+    leak[9] = 0x05;
+    an = host_build(a, HOST_ALARM2, leak, sizeof leak, true);
+    buffer_from_gateway(&buf, a, an, now);
+    CHECK(buf.count == 4 && f.uart_len == 0);
+    run(&r, &now, 41000 + RELAY_RECONNECT_MS + BUFFER_REPLAY_AFTER + 4 * BUFFER_REPLAY_EVERY, true);
+    CHECK(to_server(got) == 3 * an + ln && waiting() == 0 && f.uart_len == 0);
+    CHECK(got[35] == 1 && got[an + 35] == 2 && got[2 * an + 35] == 3 && !memcmp(got + 3 * an, l, ln));
+    for (int k = 0; k < 3; k++) {
+        server_says(&r, ack, ackn, now);
+    }
+    server_says(&r, ack2, ack2n, now);
+    CHECK(buf.count == 0 && f.uart_len == 0);
+}
+
+// The new connection dies too, half way through the replay: what the server ACKed is done, the rest goes again
+static void dead_during_replay(void)
+{
+    relay_t r;
+    uint8_t a[80], got[4096], ack[16];
+    size_t an = 0, ackn = host_build_ack(ack, HOST_ALARM, false);
+    uint32_t now = 5010;
+    start(&r, 0);
+    relay_on_tcp_closed(&r, 5000);
+    for (uint8_t k = 1; k <= 4; k++) {
+        an = alarm(a, k);
+        buffer_from_gateway(&buf, a, an, 5000);
+    }
+    run(&r, &now, 5000 + RELAY_RECONNECT_MS + BUFFER_REPLAY_AFTER + 2 * BUFFER_REPLAY_EVERY + 100, true);
+    CHECK(waiting() == 1 && buf.count == 4);
+    server_says(&r, ack, ackn, now);
+    CHECK(buf.count == 3);
+    relay_on_tcp_closed(&r, now);
+    run(&r, &now, now + RELAY_RECONNECT_MS + BUFFER_REPLAY_AFTER + 1000, true);
+    CHECK(to_server(got) == 3 * an && got[35] == 2 && got[an + 35] == 3 && got[2 * an + 35] == 4);
+    CHECK(buf.dropped_total == 0);
+}
+
+// The server is slow, so the gateway resends: one entry here, the first ACK goes to the gateway, the ACKs of the
+// copies stay here (the gateway would take them for the next alarm's), and they do not free the next alarm either
+static void resends_and_late_acks(void)
+{
+    relay_t r;
+    uint8_t a[80], ack[16];
+    size_t an = alarm(a, 1), ackn = host_build_ack(ack, HOST_ALARM, false);
+    uint32_t now = 10000;
+    start(&r, 0);
+    buffer_from_gateway(&buf, a, an, now);
+    buffer_from_gateway(&buf, a, an, now + 120);
+    CHECK(buf.count == 1 && f.uart_len == 0);
+    server_says(&r, ack, ackn, now + 200);
+    CHECK(f.uart_len == ackn);
+    an = alarm(a, 2);
+    buffer_from_gateway(&buf, a, an, now + 210);
+    server_says(&r, ack, ackn, now + 320);  // of the copy
+    CHECK(f.uart_len == ackn && buf.count == 1 && buf.queue[0].pkt[35] == 2);
+
+    // a resend after the relay's own ACK (lost on the UART): ACKed again
+    buffer_tick(&buf, now + 210 + BUFFER_HOST_ACK_MS);
+    CHECK(f.uart_len == 2 * ackn);
+    buffer_from_gateway(&buf, a, an, now + 700);
+    CHECK(f.uart_len == 3 * ackn && buf.count == 1);
+
+    // the link goes when the server has ACKed one of the two copies: not sent again
+    server_says(&r, ack, ackn, now + 710);
+    CHECK(buf.count == 1);
+    relay_on_tcp_closed(&r, now + 720);
+    buffer_tick(&buf, now + 720);
+    CHECK(buf.count == 0 && f.uart_len == 3 * ackn);
+}
+
+// WS ping/pong frames update relay->last_rx_ms, but must NOT expire un-ACKed alarms (#32); only a real host packet does
+static void ws_ping_pong_does_not_drop_alarm(void)
+{
+    relay_t r;
+    uint8_t a[80], other[16], ping[2] = {0x89, 0x00}, pong[2] = {0x8A, 0x00};
+    size_t an = alarm(a, 7), tn = host_build(other, HOST_TIME_SYNC, (const uint8_t *)"\0\0\0\0\0\0\0\1", 8, false);
+    uint32_t now = 10000;
+    start(&r, 0);
+    buffer_from_gateway(&buf, a, an, now);
+    CHECK(buf.count == 1 && f.uart_len == 0);
+
+    // ping and pong well past BUFFER_ACK_TIMEOUT: relay ACKs gateway locally, but keeps alarm for resend
+    relay_on_tcp(&r, ping, sizeof ping, now + BUFFER_ACK_TIMEOUT + 500);
+    buffer_tick(&buf, now + BUFFER_ACK_TIMEOUT + 500);
+    CHECK(buf.count == 1 && buf.queue[0].sent && !buf.queue[0].server_acked);
+    relay_on_tcp(&r, pong, sizeof pong, now + BUFFER_ACK_TIMEOUT + 1000);
+    buffer_tick(&buf, now + BUFFER_ACK_TIMEOUT + 1000);
+    CHECK(buf.count == 1);
+
+    // a real host packet from the server well after sent_ms does expire the un-ACKed alarm
+    server_says(&r, other, tn, now + BUFFER_ACK_TIMEOUT + 1500);
+    buffer_tick(&buf, now + BUFFER_ACK_TIMEOUT + 1500);
+    CHECK(buf.count == 0);
+
+    // after reconnect, stale last_app_rx_ms from the old connection must not expire a new alarm
+    relay_on_tcp_closed(&r, now + BUFFER_ACK_TIMEOUT + 1600);
+    buffer_tick(&buf, now + BUFFER_ACK_TIMEOUT + 1600);
+    CHECK(!buf.has_app_rx);
+}
+
+// Link closes during a gateway resend (relay_on_uart fails): unsend() ACKs the queued entry once, and keep() must not
+// send a second local ACK for that same entry in the same call
+static void no_double_ack_on_link_close_during_resend(void)
+{
+    relay_t r;
+    uint8_t a[80], ack[16], pad[16];
+    size_t an = alarm(a, 9), ackn = host_build_ack(ack, HOST_ALARM, false);
+    size_t pn = host_build(pad, 0x4305, (const uint8_t *)"77AA5511", 8, true);
+    uint32_t now = 20000;
+    start(&r, 0);
+    buffer_from_gateway(&buf, a, an, now);
+    CHECK(buf.count == 1 && f.uart_len == 0 && !buf.queue[0].gw_acked);
+
+    // fast path: socket write fails on gateway resend
+    f.up = false;
+    buffer_from_gateway(&buf, a, an, now + 100);
+    CHECK(r.state != RELAY_OPEN && buf.count == 1 && waiting() == 1 && buf.queue[0].gw_acked);
+    CHECK(f.uart_len == ackn && !memcmp(f.uart, ack, ackn));
+
+    // slow/per-byte path (translate_sync forces per-byte; non-alarm packet closes link before resend): also one ACK
+    start(&r, 0);
+    buf.translate_sync = true;
+    buffer_from_gateway(&buf, a, an, now);
+    CHECK(buf.count == 1 && f.uart_len == 0);
+    uint8_t combo[128];
+    memcpy(combo, pad, pn);
+    memcpy(combo + pn, a, an);
+    f.up = false;
+    buffer_from_gateway(&buf, combo, pn + an, now + 100);
+    CHECK(r.state != RELAY_OPEN && buf.count == 1 && waiting() == 1 && buf.queue[0].gw_acked);
+    CHECK(f.uart_len == ackn && !memcmp(f.uart, ack, ackn));
+    buf.translate_sync = false;
+}
+
 int main(void)
 {
     relay_t r;
@@ -142,7 +346,10 @@ int main(void)
     // up (past post-connect settle): an alarm goes straight on, no ACK from the relay, nothing queued
     an = alarm(a, 1);
     buffer_from_gateway(&buf, a, an, BUFFER_REPLAY_AFTER + 10);
-    CHECK(to_server(got) == an && !memcmp(got, a, an) && f.uart_len == 0 && buf.count == 0);
+    CHECK(to_server(got) == an && !memcmp(got, a, an) && f.uart_len == 0 && buf.count == 1);
+    server_says(&r, ack, ackn, BUFFER_REPLAY_AFTER + 20);  // the server has it: not kept any more, the gateway's ACK
+    CHECK(buf.count == 0 && f.uart_len == ackn && !memcmp(f.uart, ack, ackn));
+    f.uart_len = 0;
 
     // down: alarms ACKed in the host's place and queued; a scan result is neither
     relay_on_tcp_closed(&r, 3100);
@@ -162,19 +369,19 @@ int main(void)
     CHECK(f.sent_len == 0);
     buffer_tick(&buf, t0 + BUFFER_REPLAY_AFTER);
     an = alarm(a, 2);
-    CHECK(to_server(got) == an && !memcmp(got, a, an) && buf.count == 2);
+    CHECK(to_server(got) == an && !memcmp(got, a, an) && waiting() == 2);
     buffer_tick(&buf, t0 + BUFFER_REPLAY_AFTER + 1);  // not yet
     CHECK(to_server(got) == an);
     buffer_tick(&buf, t0 + BUFFER_REPLAY_AFTER + BUFFER_REPLAY_EVERY);
     buffer_tick(&buf, t0 + BUFFER_REPLAY_AFTER + 2 * BUFFER_REPLAY_EVERY);
-    CHECK(buf.count == 0 && buf.replayed_total == 3 && to_server(got) == 3 * an && got[2 * an + 35] == 4);
+    CHECK(waiting() == 0 && buf.replayed_total == 3 && to_server(got) == 3 * an && got[2 * an + 35] == 4);
 
     // the server's ACKs of the 3 replays are kept from the gateway; a time sync (0x5333) passes; then ACKs pass again
     f.uart_len = 0;
     for (int k = 0; k < 3; k++) {
         server_says(&r, ack, ackn, t0 + 4000);
     }
-    CHECK(f.uart_len == 0 && buf.acks_to_keep == 0);
+    CHECK(f.uart_len == 0 && buf.count == 0);
     size_t tn = host_build(other, HOST_TIME_SYNC, (const uint8_t *)"\0\0\0\0\0\0\0\1", 8, false);
     server_says(&r, other, tn, t0 + 4000);
     CHECK(f.uart_len == tn && !memcmp(f.uart, other, tn));
@@ -187,9 +394,9 @@ int main(void)
         an = alarm(a, k);
         buffer_from_gateway(&buf, a, an, t0 + 5000);
     }
-    CHECK(buf.count == BUFFER_ALARMS && buf.dropped_total == 3 && buf.queue[buf.head][5 + 30] == 3);
+    CHECK(buf.count == BUFFER_ALARMS && buf.dropped_total == 3 && buf.queue[0].pkt[5 + 30] == 3);
 
-    // FIFO ordering during post-connect settle and mid-drain, plus acks_to_keep expiry (TASK-02)
+    // FIFO ordering during post-connect settle and mid-drain, plus the end of the wait for lost ACKs (TASK-02)
     buffer_init(&buf, &r, real_uart, NULL);
     relay_on_tcp_closed(&r, 10000);
     f.sent_len = f.uart_len = 0;
@@ -213,35 +420,47 @@ int main(void)
 
     // start draining #10, then #13 arrives mid-drain (50 ms later) and must queue behind #11 and #12
     buffer_tick(&buf, t1 + BUFFER_REPLAY_AFTER);
-    CHECK(buf.count == 2 && to_server(got) == an && got[35] == 10);
+    CHECK(waiting() == 2 && to_server(got) == an && got[35] == 10);
     an = alarm(a, 13);
     buffer_from_gateway(&buf, a, an, t1 + BUFFER_REPLAY_AFTER + 50);
-    CHECK(buf.count == 3 && f.uart_len == 2 * ackn && to_server(got) == an);
+    CHECK(waiting() == 3 && f.uart_len == 2 * ackn && to_server(got) == an);
 
     // finish draining #11, #12, #13 in strict chronological FIFO order
     for (int step = 1; step <= 3; step++) {
         buffer_tick(&buf, t1 + BUFFER_REPLAY_AFTER + (uint32_t)step * BUFFER_REPLAY_EVERY);
     }
-    CHECK(buf.count == 0 && buf.acks_to_keep == 4 && to_server(got) == 4 * an);
+    CHECK(waiting() == 0 && buf.count == 4 && to_server(got) == 4 * an);
     CHECK(got[0 * an + 35] == 10 && got[1 * an + 35] == 11 && got[2 * an + 35] == 12 && got[3 * an + 35] == 13);
 
-    // once count == 0, live alarm #14 passes straight through with no local ACK
+    // once none waits, live alarm #14 passes straight through with no local ACK
     f.sent_len = f.uart_len = 0;
     an = alarm(a, 14);
     uint32_t last_rep = t1 + BUFFER_REPLAY_AFTER + 3 * BUFFER_REPLAY_EVERY;
     buffer_from_gateway(&buf, a, an, last_rep + 50);
-    CHECK(to_server(got) == an && got[35] == 14 && f.uart_len == 0 && buf.count == 0);
+    CHECK(to_server(got) == an && got[35] == 14 && f.uart_len == 0 && buf.count == 5);
 
-    // server drops 2 of the 4 replay ACKs; after BUFFER_ACK_TIMEOUT, acks_to_keep expires so live ACKs reach UART
+    // server drops 3 of the 5 ACKs: once it says anything BUFFER_ACK_TIMEOUT after the last send, it had them all, and
+    // the ACK of the next live alarm reaches the UART
     server_says(&r, ack, ackn, last_rep + 100);
     server_says(&r, ack, ackn, last_rep + 100);
-    CHECK(buf.acks_to_keep == 2 && f.uart_len == 0);
-    buffer_tick(&buf, last_rep + BUFFER_ACK_TIMEOUT - 1);
-    CHECK(buf.acks_to_keep == 2);
-    buffer_tick(&buf, last_rep + BUFFER_ACK_TIMEOUT);
-    CHECK(buf.acks_to_keep == 0);
-    server_says(&r, ack, ackn, last_rep + BUFFER_ACK_TIMEOUT + 10);
-    CHECK(f.uart_len == ackn && !memcmp(f.uart, ack, ackn));
+    CHECK(buf.count == 3 && f.uart_len == 0);
+    buffer_tick(&buf, last_rep + 50 + BUFFER_ACK_TIMEOUT);  // silence proves nothing
+    CHECK(buf.count == 3 && f.uart_len == ackn);            // (#14 ACKed in the host's place by now)
+    tn = host_build(other, HOST_TIME_SYNC, (const uint8_t *)"\0\0\0\0\0\0\0\1", 8, false);
+    server_says(&r, other, tn, last_rep + 50 + BUFFER_ACK_TIMEOUT);
+    buffer_tick(&buf, last_rep + 50 + BUFFER_ACK_TIMEOUT);
+    CHECK(buf.count == 0);
+    f.uart_len = 0;
+    an = alarm(a, 15);
+    buffer_from_gateway(&buf, a, an, last_rep + 3000);
+    server_says(&r, ack, ackn, last_rep + 3010);
+    CHECK(f.uart_len == ackn && !memcmp(f.uart, ack, ackn) && buf.count == 0);
+
+    dead_link();
+    dead_during_replay();
+    resends_and_late_acks();
+    ws_ping_pong_does_not_drop_alarm();
+    no_double_ack_on_link_close_during_resend();
 
     // cold-boot 1970 timestamps rebased on 0x5333 time sync; post-2020 timestamps untouched; checksums valid
     buffer_init(&buf, &r, real_uart, NULL);
@@ -384,7 +603,7 @@ int main(void)
     buffer_tick(&buf, t_open + BUFFER_REPLAY_AFTER - 1);
     CHECK(f.sent_len == 0 && buf.count == 1);
     buffer_tick(&buf, t_open + BUFFER_REPLAY_AFTER);
-    CHECK(to_server(got) == an && !memcmp(got, a, an) && buf.count == 0 && buf.acks_to_keep == 1);
+    CHECK(to_server(got) == an && !memcmp(got, a, an) && waiting() == 0 && buf.count == 1);
 
     // CH554 sync translation (0x43 <-> 0x53) for stock CC1310 gateway firmware:
     // 1. Server 0x4327 (INQUIRY) -> UART 0x5327; gateway 0x53FF (ACK 0x27) dropped; gateway 0x5328 -> UART ACK 0x5328 + server 0x4328

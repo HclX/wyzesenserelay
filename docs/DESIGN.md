@@ -7,7 +7,7 @@ Technical architecture, hardware design constraints, flash/CCFG safety rules, an
 | Path | Purpose |
 |---|---|
 | `common/` | Shared host protocol framing (`host_proto.c`, `host_proto.h`) and OWS build info block header (`build_info.h`). |
-| `relay/` | Portable C11 UART ↔ WebSocket frame relay (`relay.c`), POSIX/lwIP TCP socket adapter (`sock_posix.c`), and outage ring buffer (`buffer.c`). |
+| `relay/` | Portable C11 UART ↔ WebSocket frame relay (`relay.c`), POSIX/lwIP TCP socket adapter (`sock_posix.c`), and outage buffer (`buffer.c`). |
 | `contact/` | Portable C11 CC1310 2-pin cJTAG IEEE 1149.7 OSCAN1 flash programmer (`cjtag.c`), ROM serial bootloader client (`sbl.c`, including `sbl_stream_*`), startup gateway sync (`gwsync.c`), stock gateway partition packer/verifier (`stock_image.c`), and live NV export/import (`gwnv.c`). |
 | `web/` | Portable C11 HTTP Basic/Bearer auth (`http_auth.c`), streaming `multipart/form-data` parser (`multipart.c`), form fields (`form.c`), JSON strings (`json.c`), mDNS responder (`mdns_pkt.c`), and single-file Web UI (`web/index.html`). |
 | `station/` | Portable C11 parts of the provisioning station: the history of backed-up sensors, its JSON and its import (`history.c`), and the store of 64 dumps with their common page pool in the inactive OTA partition (`dump_store.c`). |
@@ -33,7 +33,7 @@ Technical architecture, hardware design constraints, flash/CCFG safety rules, an
 flowchart TD
     subgraph Portable["Portable C11 Cores (Zero OS/HW Headers, Tested on Linux via ctest)"]
         REL["relay/relay.c\n(RFC 6455 WebSocket Client:\n/ws/bridge, Query Token Auth, Ping/Pong)"]
-        BUF["relay/buffer.c\n(Outage Alarm Buffer:\nLocal 0x5319 ACK + 32-Event Queue +\n3s Settle & 200ms Paced Replay)"]
+        BUF["relay/buffer.c\n(Outage Alarm Buffer:\nAlarms kept until the server ACKs,\nlocal ACK + 32-Event Queue +\n3s Settle & 200ms Paced Replay)"]
         SBL["contact/sbl.c & cjtag.c\n(CC1310 ROM SBL & 2-pin cJTAG:\nCCFG/MAC Guard, CRC32,\nStreaming Page Flash)"]
         GWS["contact/gwsync.c\n(Startup Gateway Sync:\n0x53F0/02 OWSB ID Check -> cJTAG/SBL ->\nAuto-Reflash Pages 0..29)"]
         MP["web/multipart.c, http_auth.c, mdns_pkt.c\n(Streaming multipart/form-data,\nHTTP Basic/Bearer Auth, mDNS)"]
@@ -53,10 +53,15 @@ flowchart TD
 ### 1. Relay & Outage Buffer (`relay/`)
 
 - **Transparent UART ↔ WebSocket Bridge (`relay/relay.c`):** Connects to `ws://<host>:<port>/ws/bridge?device=<esp32|esp8266>-<mac>[&token=<token>]`, performs RFC 6455 upgrade, encapsulates raw UART bytes in binary WebSocket frames (`OP_BIN`), answers `OP_PING` with `OP_PONG`, and reconnects every `5000 ms`.
-- **Low-latency Wi-Fi & liveness:** Disables Wi-Fi modem power-save (`WIFI_PS_NONE` / `WIFI_NONE_SLEEP`), sets `TCP_NODELAY = 1`, and sends client `OP_PING` frames (`30 s` interval, `10 s` `PONG` timeout) so silent NAT drops engage the outage buffer instead of hanging.
+- **Low-latency Wi-Fi & liveness:** Disables Wi-Fi modem power-save (`WIFI_PS_NONE` / `WIFI_NONE_SLEEP`), sets `TCP_NODELAY = 1`, and sends client `OP_PING` frames (`30 s` interval, `10 s` `PONG` timeout) so a silent NAT drop is noticed within 40 s; the outage buffer covers those 40 s.
 - **Outage buffer (`relay/buffer.c`):**
-  - While `RELAY_DOWN`, `RELAY_HANDSHAKE`, during the `3000 ms` post-connect settle window, or while `b->count > 0`, incoming `0x5319` (`Alarm`) packets receive a local `HOST_ACK` (`AA 55 53 19 FF 02 6A`) and are queued in a 32-slot FIFO ring buffer (evicting oldest on overflow).
-  - Once connected for `3000 ms`, `buffer_tick()` replays one queued alarm every `200 ms`, swallowing matching server ACKs (`acks_to_keep`) and rebasing `1970` cold-boot timestamps on `0x5333` (`HOST_TIME_SYNC`).
+  - Every alarm (`0x5319`, and a leak sensor's `0x5355`) is kept in a 32-slot queue, oldest first, until the server's `HOST_ACK` for it arrives (evicting the oldest on overflow). While connected it goes straight to the server, and the server's ACK goes back to the gateway.
+  - No server ACK within `400 ms` (`BUFFER_HOST_ACK_MS`): the relay ACKs the gateway itself, which would give up after its 4th send at about `480 ms`. The alarm stays in the queue and the server's own ACK, if it comes, is kept from the gateway. The server ACKs each copy the gateway sent (`copies`); only the first of these ACKs reaches the gateway, so a late one is not taken for the next alarm's.
+  - The connection closes, is declared dead, or was replaced: everything the server has not ACKed waits for the next connection. This is how an alarm sent into a connection that had died silently survives. It can reach the server twice; the server drops copies.
+  - While `RELAY_DOWN`, `RELAY_HANDSHAKE`, during the `3000 ms` post-connect settle window, or while older alarms still wait, a new alarm is ACKed at once and queued behind them. Sensor info (`0x53F1` sub-ID `0x24`) is queued in these cases too, but not kept once sent on a settled connection.
+  - Once connected for `3000 ms`, `buffer_tick()` replays one queued alarm every `200 ms`, rebasing `1970` cold-boot timestamps on `0x5333` (`HOST_TIME_SYNC`). If an ACK is lost, the alarm leaves the queue when the server sends anything `2000 ms` or more after it was sent (`BUFFER_ACK_TIMEOUT`); silence alone never drops it.
+  - A keypad's `0x5355` is never kept: it carries no time, so a PIN delivered minutes late would arm or disarm as if just typed. Without the server the gateway gives up on it, as before.
+  - The queue is in RAM: a relay restart loses it.
   - `buffer_from_server()` filters remote `0x4312` / `OWS_SUB_ENTER_SBL` frames.
 
 ### 2. Contact Sync & Bootloader (`contact/`)

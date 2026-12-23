@@ -7,7 +7,7 @@ Broken out from [`HclX/openwyzesense`](https://github.com/HclX/openwyzesense) (`
 ## Repository Layout
 
 - `common/`: Shared host protocol framing (`host_proto.c`, `host_proto.h`) and OWS build info block header (`build_info.h`).
-- `relay/`: Portable C11 UART <-> WebSocket frame relay, ring buffer, SHA-1, Base64, and RFC 6455 client handshake.
+- `relay/`: Portable C11 UART <-> WebSocket frame relay, outage buffer, SHA-1, Base64, and RFC 6455 client handshake.
 - `contact/`: Portable C11 CC1310 2-pin cJTAG IEEE 1149.7 OSCAN1 flash programmer (`cjtag.c`), ROM serial bootloader client (`sbl.c`), boot-time gateway image sync (`gwsync.c`), dedicated stock gateway partition packer/verifier (`stock_image.c`), and `nv.json` live export/import (`gwnv.c`).
 - `web/`: Portable C11 HTTP Basic/Bearer auth, streaming multipart parser, form fields (`form.c`), JSON strings (`json.c`), mDNS responder, and single-file Setup UI (`web/index.html`).
 - `station/`: Portable C11 parts of the provisioning station (`idf/main/cjtag_task.c`): the history of backed-up sensors, its JSON and import (`history.c`), and the store of 64 dumps with their common page pool (`dump_store.c`).

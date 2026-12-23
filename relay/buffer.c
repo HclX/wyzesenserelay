@@ -12,23 +12,94 @@ void buffer_init(buffer_t *b, relay_t *r, void (*uart_write)(void *, const uint8
     host_rx_init(&b->down);
 }
 
-static void enqueue(buffer_t *b, const uint8_t *p, size_t n, uint32_t now_ms)
+static uint16_t alarm_cmd(const buffer_alarm_t *q)
 {
+    return (uint16_t)((uint16_t)q->pkt[2] << 8 | q->pkt[4]);
+}
+
+static void drop_at(buffer_t *b, unsigned i)
+{
+    b->count--;
+    if (i < b->count) {
+        memmove(&b->queue[i], &b->queue[i + 1], (b->count - i) * sizeof b->queue[0]);
+    }
+}
+
+static unsigned count_sent(const buffer_t *b)
+{
+    unsigned n = 0;
+    while (n < b->count && b->queue[n].sent) {
+        n++;
+    }
+    return n;
+}
+
+static void ack_gateway(buffer_t *b, uint16_t cmd)  // in the host's place
+{
+    uint8_t ack[16];
+    b->uart_write(b->ctx, ack, host_build_ack(ack, cmd, false));
+}
+
+// Keeps a packet from the gateway: one just sent to the server, or one that has to wait (ACKed at once then).
+// just_unsent: unsend() already ran in this call (after relay_on_uart failed), so existing entries were just ACKed.
+static void keep(buffer_t *b, const uint8_t *p, size_t n, bool sent, bool just_unsent, uint32_t now_ms)
+{
+    uint16_t cmd = (uint16_t)((uint16_t)p[2] << 8 | p[4]);
+    for (unsigned i = 0; i < b->count; i++) {
+        buffer_alarm_t *q = &b->queue[i];
+        if (q->len == n && !memcmp(q->pkt, p, n) && now_ms - q->at_ms < BUFFER_ACK_TIMEOUT) {  // the gateway's resend
+            if (!just_unsent && (!sent || q->gw_acked)) {
+                q->gw_acked = true;
+                ack_gateway(b, cmd);
+            }
+            if (sent && q->copies < UINT8_MAX) {
+                q->copies++;
+            }
+            return;
+        }
+    }
+    if (!sent) {
+        ack_gateway(b, cmd);
+        b->queued_total++;
+    }
     if (n > BUFFER_ALARM_MAX) {
-        b->dropped_total++;
+        b->dropped_total += !sent;
         return;
     }
     if (b->count == BUFFER_ALARMS) {  // full: the oldest goes
-        b->head = (b->head + 1) % BUFFER_ALARMS;
-        b->count--;
+        drop_at(b, 0);
         b->dropped_total++;
     }
-    unsigned at = (b->head + b->count) % BUFFER_ALARMS;
-    memcpy(b->queue[at], p, n);
-    b->queue_len[at] = (uint8_t)n;
-    b->queue_at_ms[at] = now_ms;
-    b->count++;
-    b->queued_total++;
+    buffer_alarm_t *q = &b->queue[b->count++];
+    memcpy(q->pkt, p, n);
+    q->len = (uint8_t)n;
+    q->sent = sent;
+    q->copies = sent;
+    q->server_acked = false;
+    q->gw_acked = !sent;
+    q->at_ms = q->sent_ms = now_ms;
+}
+
+// The connection is gone, or a new one: what the server has not ACKed has to go again
+static void unsend(buffer_t *b)
+{
+    for (unsigned i = 0; i < b->count;) {
+        buffer_alarm_t *q = &b->queue[i];
+        if (q->server_acked) {
+            drop_at(b, i);
+            continue;
+        }
+        if (!q->gw_acked) {
+            q->gw_acked = true;
+            ack_gateway(b, alarm_cmd(q));
+        }
+        if (q->sent) {
+            q->sent = false;
+            q->copies = 0;
+            b->queued_total++;
+        }
+        i++;
+    }
 }
 
 static uint64_t read_be64(const uint8_t *p)
@@ -46,13 +117,13 @@ static void rebase_queued_alarms(buffer_t *b, uint64_t server_epoch_ms, uint32_t
         return;
     }
     for (unsigned i = 0; i < b->count; i++) {
-        unsigned at = (b->head + i) % BUFFER_ALARMS;
-        uint8_t *q = b->queue[at];
-        size_t qlen = b->queue_len[at];
-        if (qlen < 15 || read_be64(q + 5) >= BUFFER_MIN_VALID_EPOCH_MS) {
+        uint8_t *q = b->queue[i].pkt;
+        size_t qlen = b->queue[i].len;
+        if (alarm_cmd(&b->queue[i]) != HOST_ALARM || b->queue[i].sent || qlen < 15 ||
+            read_be64(q + 5) >= BUFFER_MIN_VALID_EPOCH_MS) {
             continue;
         }
-        uint32_t age_ms = sync_rx_ms - b->queue_at_ms[at];
+        uint32_t age_ms = sync_rx_ms - b->queue[i].at_ms;
         uint64_t rebased = server_epoch_ms - (uint64_t)age_ms;
         for (int k = 0; k < 8; k++) {
             q[5 + k] = (uint8_t)(rebased >> (56 - 8 * k));
@@ -70,21 +141,20 @@ static void sync_state(buffer_t *b, uint32_t now_ms)
 {
     b->now_ms = now_ms;
     if (b->relay->state != RELAY_OPEN) {
-        b->acks_to_keep = 0;  // a new connection: no ACKs of the last one's replays will come
+        unsend(b);
         b->up_len = 0;
         b->sync_pending = false;
+        b->has_app_rx = false;
         return;
     }
     if (b->relay->connects != b->connects_seen) {  // just connected: the server's handshake first
         b->connects_seen = b->relay->connects;
         b->open_since_ms = now_ms;
         b->next_replay_ms = now_ms + BUFFER_REPLAY_AFTER;
-        b->acks_to_keep = 0;
+        unsend(b);
         b->up_len = 0;
         b->sync_pending = false;
-    }
-    if (b->acks_to_keep && (int32_t)(now_ms - (b->last_replay_ms + BUFFER_ACK_TIMEOUT)) >= 0) {
-        b->acks_to_keep = 0;
+        b->has_app_rx = false;
     }
 }
 
@@ -191,21 +261,29 @@ static bool is_ows_sensor_info(const host_pkt_t *p)
     return p->cmd == HOST_OWS_RSP && p->len >= 1 && p->payload[0] == 0x24;
 }
 
+// Not a keypad's (type 0x05): these packets carry no time, so a PIN sent minutes late would count as just typed
+static bool is_alarm(const host_pkt_t *p)
+{
+    return p->cmd == HOST_ALARM || (p->cmd == HOST_ALARM2 && p->len > 9 && p->payload[9] != 0x05);
+}
+
 static bool is_buffered_event(const host_pkt_t *p)
 {
-    return p->cmd == HOST_ALARM || is_ows_sensor_info(p);
+    return is_alarm(p) || is_ows_sensor_info(p);
 }
 
 void buffer_from_gateway(buffer_t *b, const uint8_t *data, size_t len, uint32_t now_ms)
 {
+    bool unsent_in_call = false;
     sync_state(b, now_ms);
-    if (settled(b, now_ms) && !b->count && !b->up_len && !b->translate_sync) {
+    if (settled(b, now_ms) && count_sent(b) == b->count && !b->up_len && !b->translate_sync) {
         relay_on_uart(b->relay, data, len, now_ms);
         bool sent = b->relay->state == RELAY_OPEN;
         if (!sent) {
-            b->acks_to_keep = 0;
+            unsend(b);
+            unsent_in_call = true;
         }
-        for (size_t i = 0; i < len; i++) {  // keep the gateway parser in step; queue if send just closed the link
+        for (size_t i = 0; i < len; i++) {  // keep the gateway parser in step; not sent if that just closed the link
             host_pkt_t p;
             if (!host_rx_feed(&b->up, data[i], &p) || !p.to_host) {
                 continue;
@@ -214,18 +292,13 @@ void buffer_from_gateway(buffer_t *b, const uint8_t *data, size_t len, uint32_t 
                 record_gateway_mac(b, &p);
                 continue;
             }
-            if (!is_buffered_event(&p)) {
-                continue;
-            }
             if (p.cmd == HOST_ALARM) {
                 record_sensor(b, &p, now_ms);
             }
-            if (sent) {
+            if (!is_buffered_event(&p) || (sent && !is_alarm(&p))) {
                 continue;
             }
-            uint8_t ack[16];
-            enqueue(b, p.payload - 5, p.len + 7, now_ms);
-            b->uart_write(b->ctx, ack, host_build_ack(ack, p.cmd, false));
+            keep(b, p.payload - 5, p.len + 7, sent, unsent_in_call, now_ms);
         }
         return;
     }
@@ -271,20 +344,20 @@ void buffer_from_gateway(buffer_t *b, const uint8_t *data, size_t len, uint32_t 
         if (p.to_host && p.cmd == HOST_ALARM) {
             record_sensor(b, &p, now_ms);
         }
-        if (p.to_host && is_buffered_event(&p) && (!settled(b, now_ms) || b->count > 0)) {
+        if (p.to_host && is_buffered_event(&p) && (!settled(b, now_ms) || count_sent(b) < b->count)) {
             if (b->relay->state == RELAY_OPEN && n < b->up_len) {
                 relay_on_uart(b->relay, b->up_pending, b->up_len - n, now_ms);
             }
-            uint8_t ack[16];
-            enqueue(b, p.payload - 5, n, now_ms);
-            b->uart_write(b->ctx, ack, host_build_ack(ack, p.cmd, false));  // in the host's place
+            keep(b, p.payload - 5, n, false, unsent_in_call, now_ms);
         } else if (b->relay->state == RELAY_OPEN) {
             relay_on_uart(b->relay, b->up_pending, b->up_len, now_ms);
-            if (b->relay->state != RELAY_OPEN && p.to_host && is_buffered_event(&p)) {
-                b->acks_to_keep = 0;
-                uint8_t ack[16];
-                enqueue(b, p.payload - 5, n, now_ms);
-                b->uart_write(b->ctx, ack, host_build_ack(ack, p.cmd, false));
+            bool sent = b->relay->state == RELAY_OPEN;
+            if (!sent) {
+                unsend(b);
+                unsent_in_call = true;
+            }
+            if (p.to_host && (sent ? is_alarm(&p) : is_buffered_event(&p))) {
+                keep(b, p.payload - 5, n, sent, unsent_in_call, now_ms);
             }
         }
         b->up_len = 0;
@@ -326,14 +399,28 @@ static bool drop_from_server(const host_pkt_t *p)
     return p->cmd == HOST_OWS_CMD && p->len >= 1 && p->payload[0] == OWS_SUB_ENTER_SBL;
 }
 
+// The server's ACK: it has the oldest alarm of that kind it was sent. True if the gateway must not see this ACK.
+static bool server_has(buffer_t *b, uint16_t cmd)
+{
+    for (unsigned i = 0; i < b->count && b->queue[i].sent; i++) {
+        if (alarm_cmd(&b->queue[i]) == cmd) {
+            buffer_alarm_t *q = &b->queue[i];
+            bool gw_acked = q->gw_acked;
+            q->gw_acked = q->server_acked = true;
+            if (--q->copies == 0) {
+                drop_at(b, i);
+            }
+            return gw_acked;
+        }
+    }
+    return false;
+}
+
 void buffer_from_server(buffer_t *b, const uint8_t *data, size_t len)
 {
     uint32_t rx_ms = b->relay ? b->relay->last_rx_ms : b->now_ms;
     if ((int32_t)(rx_ms - b->now_ms) > 0) {
         b->now_ms = rx_ms;
-    }
-    if (b->acks_to_keep && (int32_t)(b->now_ms - (b->last_replay_ms + BUFFER_ACK_TIMEOUT)) >= 0) {
-        b->acks_to_keep = 0;
     }
     for (size_t i = 0; i < len; i++) {
         host_pkt_t p;
@@ -345,14 +432,15 @@ void buffer_from_server(buffer_t *b, const uint8_t *data, size_t len)
         if (!host_rx_feed(&b->down, data[i], &p)) {
             continue;
         }
+        b->has_app_rx = true;
+        b->last_app_rx_ms = b->now_ms;
         size_t n = p.len + 7;
         if (!p.to_host && p.cmd == HOST_TIME_SYNC && p.len == 8 && b->count) {
             rebase_queued_alarms(b, read_be64(p.payload), b->now_ms);
         }
-        if (drop_from_server(&p) && n <= b->down_len) {
-            b->down_len -= n;  // remote /ws/bridge clients may never drop the attached CC1310 into raw SBL
-        } else if (b->acks_to_keep && !p.to_host && p.cmd == HOST_ACK && p.acked == HOST_ALARM && n <= b->down_len) {
-            b->acks_to_keep--;  // the ACK of a replayed alarm: the gateway had its ACK already
+        // remote /ws/bridge clients may never drop the attached CC1310 into raw SBL; or the gateway had its ACK already
+        bool stays_here = drop_from_server(&p) || (!p.to_host && p.cmd == HOST_ACK && server_has(b, p.acked));
+        if (stays_here && n <= b->down_len) {
             b->down_len -= n;
         } else if (b->translate_sync && !p.to_host && (p.cmd >> 8) == HOST_SYNC && n <= b->down_len) {
             uint8_t cmd_lo = (uint8_t)p.cmd;
@@ -379,7 +467,7 @@ void buffer_from_server(buffer_t *b, const uint8_t *data, size_t len)
         b->uart_write(b->ctx, b->down_pending, b->down_len);
         b->down_len = 0;
     }
-    if (b->down_len && !b->acks_to_keep && !b->translate_sync && !packet_in_progress(&b->down)) {
+    if (b->down_len && !count_sent(b) && !b->translate_sync && !packet_in_progress(&b->down)) {
         b->uart_write(b->ctx, b->down_pending, b->down_len);
         b->down_len = 0;
     }
@@ -388,16 +476,35 @@ void buffer_from_server(buffer_t *b, const uint8_t *data, size_t len)
 void buffer_tick(buffer_t *b, uint32_t now_ms)
 {
     sync_state(b, now_ms);
-    if (b->relay->state != RELAY_OPEN || !b->count || (int32_t)(now_ms - b->next_replay_ms) < 0) {
+    if (b->relay->state != RELAY_OPEN) {
         return;
     }
-    relay_on_uart(b->relay, b->queue[b->head], b->queue_len[b->head], now_ms);
-    if (b->relay->state == RELAY_OPEN) {  // sent: off the queue
-        b->head = (b->head + 1) % BUFFER_ALARMS;
-        b->count--;
-        b->acks_to_keep++;
-        b->last_replay_ms = now_ms;
+    // A real host packet from the server well after an alarm was sent: the server is alive and past it, ACK or not.
+    // Transport frames (WS ping/pong) never update last_app_rx_ms, so they cannot drop an un-ACKed alarm.
+    while (b->count && b->queue[0].sent && b->has_app_rx &&
+           (int32_t)(b->last_app_rx_ms - b->queue[0].sent_ms) >= BUFFER_ACK_TIMEOUT) {
+        drop_at(b, 0);
+    }
+    unsigned sent = count_sent(b);
+    for (unsigned i = 0; i < sent; i++) {
+        buffer_alarm_t *q = &b->queue[i];
+        if (!q->gw_acked && now_ms - q->sent_ms >= BUFFER_HOST_ACK_MS) {
+            q->gw_acked = true;
+            ack_gateway(b, alarm_cmd(q));
+        }
+    }
+    if (sent == b->count || (int32_t)(now_ms - b->next_replay_ms) < 0) {
+        return;
+    }
+    buffer_alarm_t *q = &b->queue[sent];
+    relay_on_uart(b->relay, q->pkt, q->len, now_ms);
+    if (b->relay->state == RELAY_OPEN) {
+        q->sent = true;
+        q->copies = 1;
+        q->sent_ms = now_ms;
         b->replayed_total++;
+    } else {
+        unsend(b);
     }
     b->next_replay_ms = now_ms + BUFFER_REPLAY_EVERY;
 }
