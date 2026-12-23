@@ -52,12 +52,23 @@ enum {
     OWS_SUB_NETWORK = 0x04,     // [] or [pan_le16, short_le16, ext_le64] -> [0x04, status, pan, short, ext]
     OWS_SUB_ENTER_SBL = 0x05,   // ["OSBL"] -> [0x05, status] (direct-UART gateways only; 0xE0 on dongle)
     OWS_SUB_NV_IMPORT = 0x06,   // [OWS_NV_*, ...] -> [0x06, OWS_NV_*, status, ...]
-    OWS_SUB_OTA_OFFER = 0x10,   // [mac(8), offer(24)] -> [0x10, status]
+    OWS_SUB_NET_KEY = 0x07,     // [] or [key(16)] -> [0x07, has_key(1)]: the secured link's network key, RAM only
+    OWS_SUB_OTA_OFFER = 0x10,   // [mac(8), offer(24)[, caps(1)]] -> [0x10, status]
     OWS_SUB_OTA_NEED = 0x11,    // gw -> host: [0x11, mac(8), slot(1), off_be32(4), len(1)] (15 B)
     OWS_SUB_OTA_DATA = 0x12,    // host -> gw: [0x12, off_be32(4), data(<=32)] (<= 37 B, ACK only)
-    OWS_SUB_OTA_DONE = 0x13,    // gw -> host: [0x13, mac(8), status(1), version_be32(4)] (14 B)
-    OWS_SUB_OVERHEARD = 0x20,   // gw -> host (GW_FLAG_ROAM): [0x20, short_le16, <0x5319 payload>], not resent
-    OWS_SUB_ADDR_RANGE = 0x23,  // [] or [first_le16, last_le16] -> [0x23, status, first_le16, last_le16]
+    OWS_SUB_OTA_DONE =
+        0x13,  // gw -> host: [0x13, mac(8), status(1), version_be32(4), optional detail_be16(2)] (14/16 B)
+    OWS_SUB_OVERHEARD = 0x20,  // gw -> host (GW_FLAG_ROAM): [0x20, short_le16, <0x5319 payload>], not resent
+    OWS_SUB_OVERHEARD_SEALED =
+        0x21,  // gw -> host (GW_FLAG_ROAM): [0x21, short_le16, -rssi(1), SL_FRAME|SL_HELLO], not resent
+    OWS_SUB_ADDR_RANGE = 0x23,       // [] or [first_le16, last_le16] -> [0x23, status, first_le16, last_le16]
+    OWS_SUB_SENSOR_INFO = 0x24,      // gw -> host: [0x24, time_be64(8), pt[0..22](22), rssi(1)] (32 B)
+    OWS_SUB_REQ_SENSOR_INFO = 0x25,  // host -> gw: [0x25, mac(8)]
+    OWS_SUB_SENSOR_DEBUG = 0x26,     // gw -> host: [0x26, time_be64(8), mac(8), len(1), data(len), rssi(1)]
+    OWS_SUB_GW_BOOT = 0x27,          // gw -> host: [0x27, reset_source(1), radio_ok(1)]
+    OWS_SUB_SENSOR_CMD = 0x28,       // host -> gw: [0x28, mac(8), seq, op, flags, len, data(len)] -> [0x28, status]
+    OWS_SUB_SENSOR_CMD_RSP = 0x29,   // gw -> host: [0x29, time_be64(8), mac(8), seq, op, status, len, data(len), rssi]
+    OWS_SUB_PROVISION_KEY = 0x2A,    // host -> gw: [0x2A, mac(8)] -> [0x2A, status]: queue SL_KEY for plaintext sensor
 };
 
 enum {
@@ -81,7 +92,7 @@ typedef struct {
     bool to_host;
     uint16_t acked;  // for HOST_ACK: the acknowledged command
     const uint8_t *payload;
-    size_t len;
+    uint16_t len;
 } host_pkt_t;
 
 size_t host_build(uint8_t *out, uint16_t cmd, const uint8_t *payload, size_t n, bool to_host);
@@ -93,7 +104,7 @@ bool host_parse(const uint8_t *p, size_t n, host_pkt_t *out);
 // Byte-stream reassembly: feed bytes; returns true when *out holds a complete packet (valid until the next call).
 typedef struct {
     uint8_t buf[HOST_MAX_PACKET];
-    size_t n;
+    uint16_t n;
 } host_rx_t;
 
 void host_rx_init(host_rx_t *rx);

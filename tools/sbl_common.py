@@ -26,6 +26,17 @@ UPDATE_MODE_REQUEST = b'\x07\xaa\x55\x43\x03\x12\x01\x57'  # host command 0x4312
 MAX_PACK_SIZE = 0x3A
 PAGE = 0x1000
 APP_END = 0x1E000  # flash pages 0-29: the only ones `flash` writes
+PAGE29 = 0x1D000  # page 29: factory MAC + key on v2 leak/climate boards (BOARD_MAC_ADDR = 0x1D000)
+
+
+def has_page29_mac(flash):
+    """True when a 128 KB flash backup holds a factory 8-hex-digit ASCII MAC at 0x1D000 (v2 leak/climate)."""
+    if len(flash) < PAGE29 + PAGE:
+        return False
+    m = flash[PAGE29 : PAGE29 + 8]
+    return len(m) == 8 and all(c in b'0123456789ABCDEF' for c in m) and m != b'00000000'
+
+
 READ_ONLY = (CMD_PING, CMD_GET_STATUS, CMD_RESET, CMD_CRC32, CMD_GET_CHIP_ID, CMD_MEMORY_READ, CMD_AUTO_BAUD)
 
 
@@ -197,15 +208,33 @@ def write_nv(fd, page):
     assert chip_crc32(fd, NV_PAGE, PAGE) == binascii.crc32(page), 'page 30 CRC differs from what was written'
 
 
+def page29_preserved(image, flash_backup):
+    """True when `image` either stops below page 29 or writes back the backup's exact page 29 bytes (stock restore)."""
+    if len(image) <= PAGE29:
+        return True
+    img_p29 = image[PAGE29 : PAGE29 + PAGE].ljust(PAGE, b'\xff')
+    return img_p29 == flash_backup[PAGE29 : PAGE29 + PAGE]
+
+
 def write_pages(fd, image, info, flash_backup, fast=False, entered=False, reset=True, nv=None):
     """Pages 0..n-1 <- image, with every check; raises before reset if anything is off. fast: GET_STATUS once per
     stretch instead of after every packet, all-FF stretches skipped, verified by the chip's CRC32 alone (no read-back;
     pages 30-31 still checked). Returns the seconds each phase took."""
     t = {'start': time.time()}
+    p29_protected = has_page29_mac(flash_backup)
+    if p29_protected and not page29_preserved(image, flash_backup):
+        raise ValueError(
+            f'refusing to overwrite page 29 ({PAGE29:#x}): image is {len(image)} bytes, '
+            'and this board stores its factory MAC and key on page 29'
+        )
     if not entered:
         _, chip_id = enter(fd)
         assert chip_id.hex() == info['chip_id'], f"chip ID {chip_id.hex()} is not the backup's {info['chip_id']}"
     assert chip_crc32(fd, 0x1F000, PAGE) == binascii.crc32(flash_backup[0x1F000:]), "page 31 is not the backup's"
+    if p29_protected:
+        assert chip_crc32(fd, PAGE29, PAGE) == binascii.crc32(flash_backup[PAGE29 : PAGE29 + PAGE]), (
+            "page 29 is not the backup's"
+        )
     keep = chip_crc32(fd, APP_END, 0x20000 - APP_END)  # pages 30-31 now (30 may have changed since)
     print(f'pages 30-31 CRC {keep:#010x} (page 31 as in the backup)')
     t['checked'] = time.time()
@@ -239,11 +268,17 @@ def write_pages(fd, image, info, flash_backup, fast=False, entered=False, reset=
     if not fast:
         assert read_mem(fd, 0, len(image)) == image, 'read-back differs'
     assert chip_crc32(fd, APP_END, 0x20000 - APP_END) == keep, 'pages 30-31 changed!'
+    if p29_protected:
+        assert chip_crc32(fd, PAGE29, PAGE) == binascii.crc32(flash_backup[PAGE29 : PAGE29 + PAGE]), 'page 29 changed!'
     if nv is not None:  # nv(current page 30) -> what to write there (#61), after the image is verified; None: nothing
         page = nv(read_mem(fd, NV_PAGE, PAGE))
         if page is not None:
             write_nv(fd, page)
         assert chip_crc32(fd, 0x1F000, PAGE) == binascii.crc32(flash_backup[0x1F000:]), 'page 31 changed!'
+        if p29_protected:
+            assert chip_crc32(fd, PAGE29, PAGE) == binascii.crc32(flash_backup[PAGE29 : PAGE29 + PAGE]), (
+                'page 29 changed!'
+            )
     t['verified'] = time.time()
     print(f'verified: chip CRC{"" if fast else " and read-back"} match, page 31 unchanged')
     if reset:

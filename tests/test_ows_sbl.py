@@ -12,7 +12,7 @@ import pytest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'tools'))
 import sbl_common as uniflash  # noqa: E402
 import uart_sbl  # noqa: E402
-from test_uart_sbl import STOCK_CCFG, chip, images, rom  # noqa: E402, F401 (rom: the fixture)
+from test_uart_sbl import STOCK_CCFG, big_image, chip, images, rom, with_page29_mac  # noqa: E402, F401 (rom: the fixture)
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 HOST_BUILD = pathlib.Path(os.environ.get('OWS_HOST_BUILD', ROOT / 'build' / 'host'))
@@ -59,6 +59,29 @@ def test_nv_wipe_and_an_nv_page(rom, tmp_path):  # noqa: F811
         assert p.returncode == 0, p.stdout + p.stderr
         assert bytes(flash[0x1E000:0x1F000]) == want and bytes(flash[0x1F000:]) == before[0x1F000:]
         assert all(a + n <= 0x1F000 for a, n in r.writes)
+
+
+@pytest.mark.parametrize('page29', [b'77000001' + b'\x11' * 0xFF8, b'\0' * 0x1000], ids=['another unit', 'filler'])
+def test_page_29_with_the_factory_mac_is_not_overwritten(rom, tmp_path, page29):  # noqa: F811
+    flash = chip()
+    with_page29_mac(flash)
+    before = bytes(flash)
+    r, port = rom(flash)
+    p = run(port, 'flash', big_image(tmp_path, page29), '--yes')
+    assert p.returncode != 0 and 'page 29' in p.stdout + p.stderr
+    assert bytes(flash) == before and not r.writes
+
+
+def test_the_units_own_page_29_may_be_in_the_image(rom, tmp_path):  # noqa: F811 (a restore from its dump)
+    flash = chip()
+    own = with_page29_mac(flash)
+    before = bytes(flash)
+    app = big_image(tmp_path, own)
+    r, port = rom(flash)
+    p = run(port, 'flash', app, '--yes')
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert bytes(flash[:0x1E000]) == app.read_bytes() and bytes(flash[0x1E000:]) == before[0x1E000:]
+    assert all(a + n <= 0x1D000 for a, n in r.writes)  # and is not even written
 
 
 def test_a_second_connection_to_a_synced_bootloader(rom):  # noqa: F811

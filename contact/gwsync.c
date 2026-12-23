@@ -125,11 +125,11 @@ static bool query_page(const gwsync_io_t *io, uint8_t part, build_info_t *out, u
                     ok = unpack_page2(p.payload, p.len, out);
                 }
                 if (ok) {
-                    *junk -= (uint32_t)(n < p.len + 7 ? n : p.len + 7);  // about: the answer's own bytes
+                    *junk -= (uint32_t)(n < p.len + 7u ? n : p.len + 7u);  // about: the answer's own bytes
                     return true;
                 }
                 if (part == 2 && p.len >= 1 && p.payload[0] == OWS_SUB_BUILD_INFO) {
-                    *junk -= (uint32_t)(n < p.len + 7 ? n : p.len + 7);
+                    *junk -= (uint32_t)(n < p.len + 7u ? n : p.len + 7u);
                     return false;
                 }
             }
@@ -190,7 +190,7 @@ static bool query_mac_cmd(const gwsync_io_t *io, uint16_t ask_cmd, char mac[9], 
             if (!parse_hex_mac(p.payload, p.len, mac)) {
                 return false;
             }
-            *junk -= (uint32_t)(n < p.len + 7 ? n : p.len + 7);
+            *junk -= (uint32_t)(n < p.len + 7u ? n : p.len + 7u);
             return true;
         }
     }
@@ -276,7 +276,7 @@ static bool query_stock(const gwsync_io_t *io, build_info_t *out, uint32_t *junk
                 for (size_t k = 0; k < vlen && p.payload[k] >= 0x20 && p.payload[k] < 0x7F; k++) {
                     out->version[k] = (char)p.payload[k];
                 }
-                *junk -= (uint32_t)(n < p.len + 7 ? n : p.len + 7);
+                *junk -= (uint32_t)(n < p.len + 7u ? n : p.len + 7u);
                 return out->version[0] != '\0';
             }
         }

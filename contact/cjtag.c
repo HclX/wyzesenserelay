@@ -957,6 +957,12 @@ static bool flash_raw(cjtag_t *c, uint32_t page_idx, const uint8_t *data_4k)
     return true;
 }
 
+bool cjtag_page29_differs(cjtag_t *c, const uint8_t *data_4k)
+{
+    bool equal;
+    return c->has_p29_mac && flash_equals(c, CJTAG_PAGE29_MAC_ADDR, data_4k, CJTAG_PAGE, &equal) && !equal;
+}
+
 bool cjtag_flash_page(cjtag_t *c, uint32_t page_idx, const uint8_t *data_4k, bool allow_nv)
 {
     // Hard safety rule: NEVER erase or write page 31 (CCFG + factory MAC) here
@@ -968,6 +974,13 @@ bool cjtag_flash_page(cjtag_t *c, uint32_t page_idx, const uint8_t *data_4k, boo
     }
     if (!c->has_ccfg_mac) {
         return fail(c, "no valid ASCII MAC in CCFG (page 31): refusing to flash");
+    }
+    if (page_idx == CJTAG_PAGE29_IDX && c->has_p29_mac) {
+        bool equal;
+        if (!flash_equals(c, CJTAG_PAGE29_MAC_ADDR, data_4k, CJTAG_PAGE, &equal)) {
+            return false;
+        }
+        return equal || fail(c, "refused: page 29 holds this unit's factory MAC and key");
     }
     if (page_idx == 0 && !vector_table_ok(data_4k)) {
         return fail(c, "page 0 does not start with a valid CC1310 Cortex-M3 vector table");
@@ -999,6 +1012,9 @@ int cjtag_write_image(cjtag_t *c, cjtag_image_fn image, void *ctx, uint32_t imag
         return -1;
     }
     for (uint32_t p = 0; p * CJTAG_PAGE < app_len; p++) {
+        if (p == CJTAG_PAGE29_IDX && c->has_p29_mac) {
+            continue;
+        }
         uint32_t n = app_len - p * CJTAG_PAGE < CJTAG_PAGE ? app_len - p * CJTAG_PAGE : CJTAG_PAGE;
         bool equal = false;
         memset(buf_4k, 0xFF, CJTAG_PAGE);

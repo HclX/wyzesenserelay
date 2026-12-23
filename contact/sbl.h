@@ -13,6 +13,7 @@
 
 #define SBL_PAGE      0x1000
 #define SBL_APP_END   0x1E000  // pages 0-29
+#define SBL_PAGE29    0x1D000  // newer units keep their factory MAC and key here
 #define SBL_NV_PAGE   0x1E000  // page 30
 #define SBL_PAGE31    0x1F000
 #define SBL_CCFG      0x1FFA8
@@ -64,13 +65,18 @@ bool sbl_verify_page(sbl_t *s, uint32_t page_idx, const uint8_t *expect_4k);
 // Read all 32 4 KB flash pages (128 KB) via sbl_dump_page().
 bool sbl_dump_flash(sbl_t *s, uint8_t *out_128k);
 
+// Page 29 holds this unit's factory MAC, and data (len bytes, the rest FF) is something else: an image that may not go
+// on this unit. False also if the chip does not answer (writing then fails).
+bool sbl_page29_differs(sbl_t *s, const uint8_t *data, size_t len);
+
 // image at 0x0 (pages 0-29 only), verified by the chip's CRC32, page 31 checked unchanged.
 bool sbl_flash(sbl_t *s, const uint8_t *image, size_t len);
 
 // The same in pieces, for a caller that cannot hold the image (the ESP8266 receives it over HTTP): begin, then the
 // image a page at a time in order (SBL_PAGE bytes, the last one shorter, a multiple of 4), then end, which checks the
 // chip's CRC32 of all of it and page 31. An image whose first page does not start with a vector table is refused
-// before anything is written. A failure on the way leaves pages 0-29 part written (the bootloader, the CCFG
+// before anything is written, and so is a page 29 that is not the unit's own, if that holds its factory MAC (by
+// sbl_flash; in pieces only when it comes to that page). A failure on the way leaves pages 0-29 part written (the bootloader, the CCFG
 // and page 30 untouched): flash again.
 bool sbl_stream_begin(sbl_t *s);
 bool sbl_stream_page(sbl_t *s, const uint8_t *data, size_t len);

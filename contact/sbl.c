@@ -391,6 +391,41 @@ static bool vector_table(const uint8_t *p, size_t len)
     return sp > 0x20000000u && sp <= 0x20005000u && (reset & 1) && reset < SBL_APP_END;
 }
 
+static const char k_page29_refused[] = "refused: page 29 holds this unit's factory MAC and key";
+
+// Whether page 29 holds a factory MAC, and if so whether the page is these len bytes and FF
+static bool read_page29(sbl_t *s, const uint8_t *data, size_t len, bool *has_mac, bool *equal)
+{
+    uint8_t mac[8];
+    if (!sbl_read_memory(s, SBL_PAGE29, mac, sizeof mac)) {
+        return s->error[0] ? false : fail(s, "page 29 could not be read");
+    }
+    *has_mac = memcmp(mac, "00000000", 8) != 0;
+    for (size_t i = 0; i < sizeof mac; i++) {
+        *has_mac = *has_mac && ((mac[i] >= '0' && mac[i] <= '9') || (mac[i] >= 'A' && mac[i] <= 'F'));
+    }
+    *equal = false;
+    if (!*has_mac) {
+        return true;
+    }
+    uint32_t crc, want = sbl_crc32_update(0xFFFFFFFFu, data, len);
+    for (; len < SBL_PAGE; len++) {
+        want = sbl_crc32_update(want, (const uint8_t *)"\xff", 1);
+    }
+    if (!sbl_chip_crc32(s, SBL_PAGE29, SBL_PAGE, &crc)) {
+        return fail(s, "no CRC32 of page 29");
+    }
+    *equal = crc == ~want;
+    return true;
+}
+
+bool sbl_page29_differs(sbl_t *s, const uint8_t *data, size_t len)
+{
+    bool has_mac, equal;
+    s->error[0] = 0;
+    return read_page29(s, data, len, &has_mac, &equal) && has_mac && !equal;
+}
+
 bool sbl_stream_page(sbl_t *s, const uint8_t *data, size_t len)
 {
     if (s->stream_at % SBL_PAGE) {
@@ -402,7 +437,14 @@ bool sbl_stream_page(sbl_t *s, const uint8_t *data, size_t len)
     if (!s->stream_at && !vector_table(data, len)) {
         return fail(s, "not a CC1310 image (no vector table at its start): nothing written");
     }
-    if (!write_area(s, s->stream_at, data, len)) {
+    bool has_mac = false, equal = false;
+    if (s->stream_at == SBL_PAGE29 && !read_page29(s, data, len, &has_mac, &equal)) {
+        return false;
+    }
+    if (has_mac && !equal) {
+        return fail(s, k_page29_refused);
+    }
+    if (!has_mac && !write_area(s, s->stream_at, data, len)) {
         return false;
     }
     s->stream_crc = sbl_crc32_update(s->stream_crc, data, len);
@@ -430,6 +472,9 @@ bool sbl_flash(sbl_t *s, const uint8_t *image, size_t len)
     }
     if (!sbl_stream_begin(s)) {
         return false;
+    }
+    if (len > SBL_PAGE29 && sbl_page29_differs(s, image + SBL_PAGE29, len - SBL_PAGE29)) {
+        return fail(s, k_page29_refused);
     }
     for (size_t at = 0; at < len; at += SBL_PAGE) {
         if (!sbl_stream_page(s, image + at, len - at < SBL_PAGE ? len - at : SBL_PAGE)) {

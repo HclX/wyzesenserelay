@@ -1301,6 +1301,8 @@ static bool cjtag_do_dump(cjtag_t *cj, int slot, char *nv_diag, size_t nv_diag_c
     return committed;
 }
 
+static const char k_page29_skip[] = "page 29 holds this sensor's MAC and key, the image has others: flash skipped";
+
 // Helper: flash staged pages 0..staged_pages-1 (+ optional NV wipe) over cJTAG (resumable on slip)
 static bool cjtag_do_flash(cjtag_t *cj, uint32_t target_pages)
 {
@@ -1656,6 +1658,11 @@ static void run_cjtag_session(cjtag_t *cj, const esp_pin_ctx_t *pctx, int pin_a,
             s_len += (size_t)snprintf(summary + s_len, sizeof summary - s_len,
                                       "%sboard mismatch (sensor is %s, staged is %s) — flash skipped",
                                       s_len ? "; " : "", active_model, staged_model);
+        } else if (staged_pages > CJTAG_PAGE29_IDX && stage_read_page(CJTAG_PAGE29_IDX, scratch_page) &&
+                   cjtag_page29_differs(cj, scratch_page)) {
+            board_mismatch = true;
+            s_len +=
+                (size_t)snprintf(summary + s_len, sizeof summary - s_len, "%s%s", s_len ? "; " : "", k_page29_skip);
         } else {
             uint32_t target = staged_pages + (staged_wipe_nv ? 1u : 0u);
             xSemaphoreTake(lock, portMAX_DELAY);
@@ -2009,6 +2016,11 @@ static void run_sbl_session(const sblprobe_result_t *map)
             s_len += (size_t)snprintf(summary + s_len, sizeof summary - s_len,
                                       "%sboard mismatch (sensor is %s, staged is %s) — flash skipped",
                                       s_len ? "; " : "", active_model, staged_model);
+        } else if (staged_pages > CJTAG_PAGE29_IDX && stage_read_page(CJTAG_PAGE29_IDX, scratch_page) &&
+                   sbl_page29_differs(&sbl, scratch_page, CJTAG_PAGE)) {
+            board_mismatch = true;
+            s_len +=
+                (size_t)snprintf(summary + s_len, sizeof summary - s_len, "%s%s", s_len ? "; " : "", k_page29_skip);
         } else {
             uint32_t target = staged_pages + (staged_wipe_nv ? 1u : 0u);
             xSemaphoreTake(lock, portMAX_DELAY);
