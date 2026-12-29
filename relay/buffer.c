@@ -256,9 +256,20 @@ static bool is_sync_rsp(const buffer_t *b, uint16_t pkt_cmd)
     return b->sync_pending && (uint8_t)pkt_cmd == (uint8_t)(b->sync_cmd + 1);
 }
 
-static bool is_ows_sensor_info(const host_pkt_t *p)
+static bool is_buffered_ows_event(const host_pkt_t *p)
 {
-    return p->cmd == HOST_OWS_RSP && p->len >= 1 && p->payload[0] == 0x24;
+    if (p->cmd != HOST_OWS_RSP || p->len < 1) {
+        return false;
+    }
+    switch (p->payload[0]) {
+        case OWS_SUB_SENSOR_INFO:
+        case OWS_SUB_OTA_DONE:
+        case OWS_SUB_SENSOR_CMD_RSP:
+        case OWS_SUB_GW_BOOT:
+            return true;
+        default:
+            return false;
+    }
 }
 
 // Not a keypad's (type 0x05): these packets carry no time, so a PIN sent minutes late would count as just typed
@@ -269,7 +280,7 @@ static bool is_alarm(const host_pkt_t *p)
 
 static bool is_buffered_event(const host_pkt_t *p)
 {
-    return is_alarm(p) || is_ows_sensor_info(p);
+    return is_alarm(p) || is_buffered_ows_event(p);
 }
 
 void buffer_from_gateway(buffer_t *b, const uint8_t *data, size_t len, uint32_t now_ms)

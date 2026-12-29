@@ -246,8 +246,9 @@ static sbl_t s_sbl;  // shared across contact_gwsync() and contact_flash_*() und
 static uint8_t s_page[SBL_PAGE];
 static size_t s_fill;
 static bool s_wipe_nv;
+static bool s_flash_force;
 
-bool contact_flash_begin(const char *expect_mac, bool wipe_nv, char *msg, size_t cap)
+bool contact_flash_begin(const char *expect_mac, bool wipe_nv, bool force, char *msg, size_t cap)
 {
     sbl_io_t io = {sbl_write, sbl_read, sbl_flush, NULL};
     if (!contact_uart_take(5000)) {
@@ -256,6 +257,7 @@ bool contact_flash_begin(const char *expect_mac, bool wipe_nv, char *msg, size_t
     }
     s_fill = 0;
     s_wipe_nv = wipe_nv;
+    s_flash_force = force;
     sbl_init(&s_sbl, &io);
     bool ok = sbl_connect(&s_sbl, expect_mac);
     if (!ok) {
@@ -281,6 +283,11 @@ bool contact_flash_write(const uint8_t *data, size_t len)
         s_fill += n;
         at += n;
         if (s_fill == SBL_PAGE) {
+            if (s_sbl.stream_at == 0 && !s_flash_force &&
+                !gwsync_check_contact_image(s_page, SBL_PAGE, s_sbl.error, sizeof s_sbl.error)) {
+                s_fill = 0;
+                return false;
+            }
             if (!sbl_stream_page(&s_sbl, s_page, SBL_PAGE)) {
                 s_fill = 0;
                 return false;
@@ -295,7 +302,12 @@ bool contact_flash_end(bool rx_ok, char *msg, size_t cap)
 {
     bool ok = rx_ok;
     if (ok && s_fill > 0) {
-        ok = sbl_stream_page(&s_sbl, s_page, s_fill);
+        if (s_sbl.stream_at == 0 && !s_flash_force &&
+            !gwsync_check_contact_image(s_page, s_fill, s_sbl.error, sizeof s_sbl.error)) {
+            ok = false;
+        } else {
+            ok = sbl_stream_page(&s_sbl, s_page, s_fill);
+        }
         s_fill = 0;
     }
     if (ok) {
@@ -322,7 +334,7 @@ bool contact_flash_end(bool rx_ok, char *msg, size_t cap)
 
 bool contact_flash(const uint8_t *image, size_t len, const char *expect_mac, bool wipe_nv, char *msg, size_t cap)
 {
-    if (!contact_flash_begin(expect_mac, wipe_nv, msg, cap)) {
+    if (!contact_flash_begin(expect_mac, wipe_nv, false, msg, cap)) {
         return false;
     }
     bool ok = contact_flash_write(image, len);
@@ -522,24 +534,37 @@ bool contact_stock_end(bool rx_ok, char *msg, size_t cap)
 
 static gwsync_report_t gw_report;
 static bool gw_checked;
+static portMUX_TYPE gw_steps_mux = portMUX_INITIALIZER_UNLOCKED;
 static char gw_steps[6][120];  // the last steps, for the status page while the check runs and after
 static unsigned gw_nsteps;
 
 static void gw_progress(void *ctx, const char *step)
 {
     (void)ctx;
-    snprintf(gw_steps[gw_nsteps % 6], sizeof gw_steps[0], "%lu ms %s", (unsigned long)(esp_timer_get_time() / 1000),
-             step);
+    char line[120];
+    snprintf(line, sizeof line, "%lu ms %s", (unsigned long)(esp_timer_get_time() / 1000), step);
+    portENTER_CRITICAL(&gw_steps_mux);
+    memcpy(gw_steps[gw_nsteps % 6], line, sizeof gw_steps[0]);
     gw_nsteps++;
+    portEXIT_CRITICAL(&gw_steps_mux);
     ESP_LOGI("contact", "gateway check: %s", step);
 }
 
 size_t contact_gwsync_steps(char *out, size_t cap)  // the last steps, oldest first, one per line
 {
+    char snap[6][120];
+    unsigned count;
+    portENTER_CRITICAL(&gw_steps_mux);
+    count = gw_nsteps;
+    unsigned start = count > 6 ? count - 6 : 0;
+    for (unsigned i = start; i < count; i++) {
+        memcpy(snap[i - start], gw_steps[i % 6], sizeof snap[0]);
+    }
+    portEXIT_CRITICAL(&gw_steps_mux);
     size_t n = 0;
     out[0] = 0;
-    for (unsigned i = gw_nsteps > 6 ? gw_nsteps - 6 : 0; i < gw_nsteps && n + 1 < cap; i++) {
-        n += (size_t)snprintf(out + n, cap - n, "%s\n", gw_steps[i % 6]);
+    for (unsigned i = start; i < count && n + 1 < cap; i++) {
+        n += (size_t)snprintf(out + n, cap - n, "%s\n", snap[i - start]);
     }
     return n < cap ? n : cap - 1;
 }
@@ -877,6 +902,25 @@ void contact_gwsync(void)
     contact_uart_give();
     gw_checked = true;
     ESP_LOGI("contact", "gateway: %s", gw_report.msg);
+}
+
+void contact_gwsync_reprobe(void)
+{
+    gwsync_io_t io = {sbl_write, sbl_read,    sbl_flush, gw_reset,       gw_bootloader,         gw_sleep,
+                      gw_image,  gw_progress, NULL,      gw_cjtag_flash, settings.contact_flash};
+    uint32_t img_len = 0;
+    active_gw_image(&img_len);
+    if (!contact_uart_take(5000)) {
+        return;
+    }
+    gwsync_probe(&io, img_len, s_page, &gw_report);
+    if (!gw_report.mac[0] && s_sbl.mac[0]) {
+        memcpy(gw_report.mac, s_sbl.mac, sizeof gw_report.mac);
+    }
+    contact_uart_flush_input();
+    contact_uart_give();
+    gw_checked = true;
+    ESP_LOGI("contact", "gateway re-probe: %s", gw_report.msg);
 }
 
 const gwsync_report_t *contact_gwsync_report(void)

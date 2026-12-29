@@ -306,6 +306,18 @@ void setup_post()
     set_field("url", settings.url, sizeof settings.url, true);
     set_field("token", settings.token, sizeof settings.token, true);
     set_field("admin_pass", settings.admin_pass, sizeof settings.admin_pass, false);
+    if (server.hasArg("token_clear")) {
+        String c = server.arg("token_clear");
+        if (c == "1" || c == "true" || c == "on") {
+            settings.token[0] = 0;
+        }
+    }
+    if (server.hasArg("admin_pass_clear")) {
+        String c = server.arg("admin_pass_clear");
+        if (c == "1" || c == "true" || c == "on") {
+            settings.admin_pass[0] = 0;
+        }
+    }
     if (server.hasArg("skip_gwsync")) {
         String s = server.arg("skip_gwsync");
         settings.skip_gwsync = (s == "1" || s == "true" || s == "on") ? 1 : 0;
@@ -580,14 +592,20 @@ void sbl_drain(void *)
     }
 }
 
+bool sbl_force = false;
+
 bool sbl_put_page()
 {
+    if (sbl_ok && sbl.stream_at == 0 && !sbl_force &&
+        !gwsync_check_contact_image(sbl_page, sbl_fill, sbl.error, sizeof sbl.error)) {
+        sbl_ok = false;
+    }
     sbl_ok = sbl_ok && sbl_stream_page(&sbl, sbl_page, sbl_fill);
     sbl_fill = 0;
     return sbl_ok;
 }
 
-// POST /contact/flash?mac=<MAC>&nv=wipe (both optional), multipart, the image for pages 0-29 (the -app.bin)
+// POST /contact/flash?mac=<MAC>&nv=wipe&force=1 (optional), multipart, the image for pages 0-29 (the -app.bin)
 void contact_flash_upload()
 {
     HTTPUpload &u = server.upload();
@@ -603,6 +621,7 @@ void contact_flash_upload()
         sbl_io_t io = {sbl_out, sbl_in, sbl_drain, nullptr};
         String mac = server.arg("mac");
         sbl_wipe_nv = server.arg("nv") == "wipe";
+        sbl_force = server.arg("force") == "1" || server.arg("force") == "true";
         sbl_init(&sbl, &io);
         const char *expect = mac.length() ? mac.c_str() : nullptr;
         bool ok = sbl_connect(&sbl, expect);
@@ -658,6 +677,8 @@ void contact_flash_upload()
     }
 }
 
+void gw_reprobe();
+
 void contact_flash_done()
 {
     bool started = flash_started;
@@ -682,6 +703,9 @@ void contact_flash_done()
     if (sbl_ok && (server.arg("keep") == "1" || server.arg("keep") == "true") && !settings.skip_gwsync) {
         settings.skip_gwsync = 1;
         settings_save();
+    }
+    if (sbl_ok) {
+        gw_reprobe();
     }
     delay(100);
     sbl_drain(nullptr);
@@ -1241,6 +1265,26 @@ void contact_ccfg_mac()
     server.send(r < 0 ? 500 : 200, "text/plain", msg + "\n");
 }
 
+void gw_reprobe()
+{
+    gwsync_io_t io = {sbl_out,  sbl_in,      sbl_drain, gw_reset,       gw_bootloader,  gw_sleep,
+                      gw_image, gw_progress, nullptr,   gw_cjtag_flash, GWSYNC_VIA_AUTO};
+    uint32_t img_len = 0;
+    active_gw_image(&img_len);
+    gw_busy = true;
+    gwsync_probe(&io, img_len, sbl_page, &gw_report);
+    if (!gw_report.mac[0] && sbl.mac[0]) {
+        memcpy(gw_report.mac, sbl.mac, sizeof gw_report.mac);
+    }
+    gw_busy = false;
+    gw_checked = true;
+    buffer.translate_sync = gw_report.stock || settings.stock_gw;
+    if (buffer.translate_sync && strlen(gw_report.mac) == 8) {
+        memcpy(buffer.ch554_mac, gw_report.mac, sizeof buffer.ch554_mac);
+    }
+    sbl_drain(nullptr);
+}
+
 void gw_sync()
 {
     gwsync_io_t io = {sbl_out,  sbl_in,      sbl_drain, gw_reset,       gw_bootloader,  gw_sleep,
@@ -1347,8 +1391,11 @@ void api_status()
     for (unsigned i = 0; i < buffer.sensor_count; i++) {
         const buffer_sensor_t &s = buffer.sensors[i];
         uint32_t seen_s = (uint32_t)(now - s.last_seen_ms) / 1000u;
-        snprintf(n, sizeof n, "%s{\"mac\":\"%.8s\",\"type\":%u,\"rssi\":%d,\"bat_mv\":%u,\"seen_s\":%lu}", i ? "," : "",
-                 s.mac, (unsigned)s.type, (int)s.last_rssi, (unsigned)s.last_bat_mv, (unsigned long)seen_s);
+        char mac_raw[9];
+        snprintf(mac_raw, sizeof mac_raw, "%.8s", s.mac);
+        b += (i ? ",{\"mac\":" : "{\"mac\":") + js(mac_raw);
+        snprintf(n, sizeof n, ",\"type\":%u,\"rssi\":%d,\"bat_mv\":%u,\"seen_s\":%lu}", (unsigned)s.type,
+                 (int)s.last_rssi, (unsigned)s.last_bat_mv, (unsigned long)seen_s);
         b += n;
     }
     b += "]}";

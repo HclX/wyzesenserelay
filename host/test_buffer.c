@@ -704,6 +704,38 @@ int main(void)
     CHECK(to_server(got) == n_exp_rsp && !memcmp(got, exp_rsp43, n_exp_rsp));
     CHECK(!strcmp(buf.gateway_mac, "7779749A"));
 
+    // Outage buffer keeps OTA_DONE, GW_BOOT, and SENSOR_CMD_RSP alongside SENSOR_INFO (#16), while still dropping
+    // OVERHEARD_SEALED and SENSOR_DEBUG.
+    buffer_init(&buf, &r, real_uart, NULL);
+    relay_on_tcp_closed(&r, 20000);
+    f.sent_len = f.uart_len = 0;
+    uint8_t ev_ota[32], ev_boot[16], ev_rsp[32], ev_oh[24], ev_dbg[24];
+    static const uint8_t pl_ota[14] = {OWS_SUB_OTA_DONE, 'A', 'B', 'C', 'D', '1', '2', '3', '4', 0, 0, 0, 0, 2};
+    static const uint8_t pl_boot[3] = {OWS_SUB_GW_BOOT, 2, 1};
+    static const uint8_t pl_rsp[14] = {OWS_SUB_SENSOR_CMD_RSP, 0, 0, 0, 0, 0, 0, 0, 1, 7, 1, 0, 0, 40};
+    static const uint8_t pl_oh[6] = {OWS_SUB_OVERHEARD_SEALED, 1, 2, 60, 0xAA, 0xBB};
+    static const uint8_t pl_dbg[6] = {OWS_SUB_SENSOR_DEBUG, 0, 0, 0, 0, 1};
+    size_t n_ota = host_build(ev_ota, HOST_OWS_RSP, pl_ota, sizeof pl_ota, true);
+    size_t n_boot = host_build(ev_boot, HOST_OWS_RSP, pl_boot, sizeof pl_boot, true);
+    size_t n_rsp = host_build(ev_rsp, HOST_OWS_RSP, pl_rsp, sizeof pl_rsp, true);
+    size_t n_oh = host_build(ev_oh, HOST_OWS_RSP, pl_oh, sizeof pl_oh, true);
+    size_t n_dbg = host_build(ev_dbg, HOST_OWS_RSP, pl_dbg, sizeof pl_dbg, true);
+    buffer_from_gateway(&buf, ev_ota, n_ota, 20010);
+    buffer_from_gateway(&buf, ev_oh, n_oh, 20020);
+    buffer_from_gateway(&buf, ev_boot, n_boot, 20030);
+    buffer_from_gateway(&buf, ev_dbg, n_dbg, 20040);
+    buffer_from_gateway(&buf, ev_rsp, n_rsp, 20050);
+    CHECK(buf.count == 3);
+    uint32_t t_ev = 20000 + RELAY_RECONNECT_MS;
+    handshake(&r, t_ev);
+    for (int step = 0; step < 3; step++) {
+        buffer_tick(&buf, t_ev + BUFFER_REPLAY_AFTER + (uint32_t)step * BUFFER_REPLAY_EVERY);
+    }
+    size_t n_ev = to_server(got);
+    CHECK(n_ev == n_ota + n_boot + n_rsp);
+    CHECK(!memcmp(got, ev_ota, n_ota) && !memcmp(got + n_ota, ev_boot, n_boot) &&
+          !memcmp(got + n_ota + n_boot, ev_rsp, n_rsp));
+
     printf("%d checks, %d failed\n", checks, failures);
     return failures != 0;
 }

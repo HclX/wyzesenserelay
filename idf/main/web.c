@@ -174,9 +174,10 @@ static esp_err_t api_status(httpd_req_t *req)
     json_str(log_js, sizeof log_js, log_raw);
     json_str(flash, sizeof flash, last_flash);
     char wp_js[40], wn_js[40], wr_js[40], wt_js[40], wm_js[40], wc_js[40], ws_js[40];
-    char board_raw[33], board_js[80];
+    char board_raw[33], board_js[80], build_js[160];
     snprintf(board_raw, sizeof board_raw, "%s", OWS_BOARD[0] ? OWS_BOARD : DEFAULT_BOARD);
     json_str(board_js, sizeof board_js, board_raw);
+    json_str(build_js, sizeof build_js, build);
     json_str(wp_js, sizeof wp_js, settings.wire_power);
     json_str(wn_js, sizeof wn_js, settings.wire_minus);
     json_str(wr_js, sizeof wr_js, settings.wire_r);
@@ -198,7 +199,7 @@ static esp_err_t api_status(httpd_req_t *req)
         "\"uptime\":%lu,\"heap\":%lu,\"log\":%s,\"flash\":%s,\"contact_mac\":%s,"
         "\"wires\":{\"power\":%s,\"minus\":%s,\"r\":%s,\"t\":%s,\"m\":%s,\"c\":%s,\"s\":%s},"
         "\"pins\":{\"power\":%d,\"r\":%d,\"t\":%d,\"m\":%d,\"c\":%d,\"s\":%d,\"w\":%d},"
-        "\"build\":\"%s\",\"chip\":\"" CHIP "\",\"board\":%s,\"fw_file\":\"" FW_FILE "\","
+        "\"build\":%s,\"chip\":\"" CHIP "\",\"board\":%s,\"fw_file\":\"" FW_FILE "\","
         "\"gw\":{\"checked\":%s,\"result\":\"%s\",\"via_cjtag\":%s,\"msg\":%s,\"steps\":%s,\"carried\":%s,"
         "\"running\":%s},\"sensors\":[",
         name, mdns, ssid, url, ip, net_setup_ap() ? "true" : "false",
@@ -210,16 +211,18 @@ static esp_err_t api_status(httpd_req_t *req)
         (unsigned long)(esp_timer_get_time() / 1000000), (unsigned long)esp_get_free_heap_size(), log_js, flash,
         cmac_js, wp_js, wn_js, wr_js, wt_js, wm_js, wc_js, ws_js, OWS_PIN_CONTACT_POWER, OWS_PIN_CONTACT_TX,
         OWS_PIN_CONTACT_RX, OWS_PIN_CONTACT_TMS, OWS_PIN_CONTACT_TCK, OWS_PIN_CONTACT_RESET, OWS_PIN_CONTACT_BOOT,
-        build, board_js, gw_checked ? "true" : "false", g ? results[g->result] : "same",
+        build_js, board_js, gw_checked ? "true" : "false", g ? results[g->result] : "same",
         g && g->via_cjtag ? "true" : "false", gwmsg, steps, g ? carried : "null",
         g && (g->answered || g->result == GWSYNC_UPDATED) ? running : "null");
     size_t pos = len > 0 && len < 6140 ? (size_t)len : 0;
     for (unsigned i = 0; i < n_sns && pos + 96 < 6144; i++) {
         uint32_t seen_s = (uint32_t)(sns_now - sns[i].last_seen_ms) / 1000u;
-        pos += (size_t)snprintf(body + pos, 6144 - pos,
-                                "%s{\"mac\":\"%.8s\",\"type\":%u,\"rssi\":%d,\"bat_mv\":%u,\"seen_s\":%lu}",
-                                i ? "," : "", sns[i].mac, (unsigned)sns[i].type, (int)sns[i].last_rssi,
-                                (unsigned)sns[i].last_bat_mv, (unsigned long)seen_s);
+        char mac_raw[9], mac_js[24];
+        snprintf(mac_raw, sizeof mac_raw, "%.8s", sns[i].mac);
+        json_str(mac_js, sizeof mac_js, mac_raw);
+        pos += (size_t)snprintf(
+            body + pos, 6144 - pos, "%s{\"mac\":%s,\"type\":%u,\"rssi\":%d,\"bat_mv\":%u,\"seen_s\":%lu}", i ? "," : "",
+            mac_js, (unsigned)sns[i].type, (int)sns[i].last_rssi, (unsigned)sns[i].last_bat_mv, (unsigned long)seen_s);
     }
     snprintf(body + pos, 6144 - pos, "]}");
     httpd_resp_set_type(req, "application/json");
@@ -327,6 +330,16 @@ static esp_err_t setup_post(httpd_req_t *req)
     set_field(body, "url", settings.url, sizeof settings.url, true);
     set_field(body, "token", settings.token, sizeof settings.token, true);
     set_field(body, "admin_pass", settings.admin_pass, sizeof settings.admin_pass, false);
+    char clr[16] = "";
+    if (form_value(body, "token_clear", clr, sizeof clr) &&
+        (clr[0] == '1' || !strcmp(clr, "true") || !strcmp(clr, "on"))) {
+        settings.token[0] = 0;
+    }
+    clr[0] = 0;
+    if (form_value(body, "admin_pass_clear", clr, sizeof clr) &&
+        (clr[0] == '1' || !strcmp(clr, "true") || !strcmp(clr, "on"))) {
+        settings.admin_pass[0] = 0;
+    }
     char skip[16] = "", via[8] = "", gw_fw[16] = "";
     if (form_value(body, "skip_gwsync", skip, sizeof skip)) {
         settings.skip_gwsync = skip[0] == '1' || !strcmp(skip, "true") || !strcmp(skip, "on");
@@ -758,12 +771,14 @@ static esp_err_t contact_flash_post(httpd_req_t *req)
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
                                    "an image for pages 0-29, a multiple of 4 bytes (a form field image, or the body)");
     }
-    char query[96] = "", mac[12] = "", nv[8] = "", keep[8] = "";
+    char query[128] = "", mac[12] = "", nv[8] = "", keep[8] = "", force[8] = "";
     httpd_req_get_url_query_str(req, query, sizeof query);
     httpd_query_key_value(query, "mac", mac, sizeof mac);
     httpd_query_key_value(query, "nv", nv, sizeof nv);
     httpd_query_key_value(query, "keep", keep, sizeof keep);
-    if (!contact_flash_begin(mac[0] ? mac : NULL, !strcmp(nv, "wipe"), last_flash, sizeof last_flash)) {
+    httpd_query_key_value(query, "force", force, sizeof force);
+    bool force_board = force[0] == '1' || !strcmp(force, "true");
+    if (!contact_flash_begin(mac[0] ? mac : NULL, !strcmp(nv, "wipe"), force_board, last_flash, sizeof last_flash)) {
         ESP_LOGW(TAG, "%s", last_flash);
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, last_flash);
     }
@@ -772,6 +787,9 @@ static esp_err_t contact_flash_post(httpd_req_t *req)
     if (ok && (keep[0] == '1' || !strcmp(keep, "true")) && !settings.skip_gwsync) {
         settings.skip_gwsync = true;
         settings_save();
+    }
+    if (ok) {
+        contact_gwsync_reprobe();
     }
     relay_task_reconnect();
     ESP_LOGI(TAG, "%s", last_flash);
