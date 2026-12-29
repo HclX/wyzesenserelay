@@ -336,6 +336,7 @@ bootloader without reflashing the ESP.</p>
 <dl id=cgwinfo hidden style="margin-top:10px"><dt>App</dt><dd id=cgwapp>–</dd><dt>Build</dt><dd id=cgwver>–</dd></dl>
 <label class=check><input type=checkbox id=gwkeep checked>Pause startup auto-sync so reboots keep this image</label>
 <label class=check><input type=checkbox id=gwwipe>Wipe paired sensors (NV page 30)</label>
+<label class=check id=gwforcewrap hidden><input type=checkbox id=gwforce>Flash anyway (override board/app check)</label>
 <button class=btn id=gwgo>Flash radio</button>
 <div class=prog id=gwprog><i></i></div><div class=msg id=cgwmsg></div></div>
 
@@ -363,7 +364,9 @@ packed <code>0x1EFA8</code> image) in the relay’s dedicated flash partition so
 <label>wyzesense2mqtt-rs bridge</label>
 <div class=urlbox><span class=urlfix>ws://</span><input type=text name=url id=seturl autocomplete=off autocapitalize=off spellcheck=false placeholder=host:8080><span class=urlfix>/ws/bridge</span></div>
 <label>Bridge token</label><input type=password name=token autocomplete=new-password>
+<label class=check><input type=checkbox name=token_clear value=1>Clear bridge token</label>
 <label>Admin password (recommended: without it, anyone on the network can change and flash this relay)</label><input type=password name=admin_pass autocomplete=new-password placeholder="uses bridge token if unset">
+<label class=check><input type=checkbox name=admin_pass_clear value=1>Clear admin password</label>
 </fieldset>
 <fieldset><legend>Device</legend>
 <label>Carried gateway firmware</label><select name=gw_fw id=setgwfw><option value=ows>OpenWyzeSense (custom gateway)</option><option value=stock id=optstock>Stock Wyze v1.8 (dongle gateway)</option></select>
@@ -535,12 +538,19 @@ else{busy=false;b.disabled=false}}catch(e){busy=false;b.disabled=false;showMsg($
 $('fwgo').onclick=()=>upload('/ota','image',$('fwfile').files[0],$('fwprog'),$('fwmsg'),$('fwgo'),()=>{
 $('fwmsg').textContent+=' — waiting for it to come back…';busy=true;
 setTimeout(function back(){fetch('/api/status').then(()=>location.reload(),()=>setTimeout(back,2000))},6000)});
-$('gwfile').onchange=async()=>{const f=$('gwfile').files[0];$('cgwinfo').hidden=!f;if(!f)return;
+$('gwfile').onchange=async()=>{const f=$('gwfile').files[0];$('cgwinfo').hidden=!f;
+$('gwforcewrap').hidden=true;$('gwforce').checked=false;$('gwgo').disabled=false;$('cgwmsg').className='msg';$('cgwmsg').textContent='';
+if(!f)return;
 const b=new Uint8Array(await f.arrayBuffer());const g=findBi(b,false);
 const warn=b.length>0x1e000?' (too large: > 120 KB; pick -app.bin)':b.length%4?' (size not a multiple of 4)':'';
-$('cgwapp').textContent=(g<0?'raw image ('+b.length+' B)':txt(b,g+64,12)+' · '+txt(b,g+16,24))+warn;
-$('cgwver').textContent=g<0?'no build-info block':txt(b,g+76,40)+' · '+Array.from(b.slice(g+8,g+16),x=>x.toString(16).padStart(2,'0')).join('').slice(0,8)};
-$('gwgo').onclick=()=>{const q=[];if($('gwkeep').checked)q.push('keep=1');if($('gwwipe').checked)q.push('nv=wipe');
+const app=g<0?'':txt(b,g+64,12),prod=g<0?'':txt(b,g+16,24),brd=g<0?'':txt(b,g+40,24);
+$('cgwapp').textContent=(g<0?'raw image ('+b.length+' B)':app+' · '+prod+(brd?' ('+brd+')':''))+warn;
+$('cgwver').textContent=g<0?'no build-info block':txt(b,g+76,40)+' · '+Array.from(b.slice(g+8,g+16),x=>x.toString(16).padStart(2,'0')).join('').slice(0,8);
+const badBoard=g>=0&&(app!='gateway'||(brd?brd!='Wyze Sense v1 contact':prod!='gateway-contact-v1'));
+if(badBoard){showMsg($('cgwmsg'),false,'Board/app mismatch: image is '+prod+' ('+app+' / '+(brd||'?')+'), not gateway for Wyze Sense v1 contact.');
+$('gwforcewrap').hidden=false;$('gwgo').disabled=true}};
+$('gwforce').onchange=()=>{$('gwgo').disabled=!$('gwforcewrap').hidden&&!$('gwforce').checked};
+$('gwgo').onclick=()=>{const q=[];if($('gwkeep').checked)q.push('keep=1');if($('gwwipe').checked)q.push('nv=wipe');if($('gwforce').checked)q.push('force=1');
 upload('/contact/flash'+(q.length?'?'+q.join('&'):''),'image',$('gwfile').files[0],$('gwprog'),$('cgwmsg'),$('gwgo'))};
 $('stkgo').onclick=()=>upload('/contact/stock','image',$('stkfile').files[0],$('stkprog'),$('stkmsg'),$('stkgo'));
 $('reset').onclick=async()=>{const r=await fetch('/contact/reset',{method:'POST'});

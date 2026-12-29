@@ -516,3 +516,30 @@ def test_never_an_older_one(contact, tmp_path, running, carried, result):
         assert out['running'] == running and out['mac'] == '777B42DF'
     else:
         assert bytes(flash[: len(a)]) == a
+
+
+def test_check_contact_image(tmp_path):
+    def make_img(product, board, app):
+        block = (
+            struct.pack('<IBBH8s', 0x4253574F, 1, 0, 0, b'\x01' * 8)
+            + product.encode().ljust(24, b'\0')
+            + board.encode().ljust(24, b'\0')
+            + app.encode().ljust(12, b'\0')
+            + b'v0.2.24'.ljust(40, b'\0')
+        )
+        return b'\xff' * 64 + block + b'\xff' * 64
+
+    cases = [
+        (ROOT / 'firmware/gateway-contact-v1-app.bin', 0, 'ok'),
+        (make_img('gateway-contact-v1', 'Wyze Sense v1 contact', 'gateway'), 0, 'ok'),
+        (make_img('gateway-contact-v1', '', 'gateway'), 0, 'ok'),
+        (make_img('gateway-dongle', 'Wyze Sense dongle', 'gateway'), 1, 'gateway-dongle'),
+        (make_img('sensor-contact-v1', 'Wyze Sense v1 contact', 'sensor'), 1, 'sensor'),
+        (b'\xff' * 256, 0, 'ok'),  # raw image without OWSB passes to SBL vector-table check
+    ]
+    for i, (src, want_rc, want_text) in enumerate(cases):
+        path = src if isinstance(src, pathlib.Path) else tmp_path / f'img{i}.bin'
+        if not isinstance(src, pathlib.Path):
+            path.write_bytes(src)
+        r = subprocess.run([str(GWSYNC), '--check-image', str(path)], capture_output=True, text=True)
+        assert r.returncode == want_rc and want_text in r.stdout, (path, r.returncode, r.stdout, r.stderr)

@@ -79,3 +79,8 @@ bool gwsync_query(const gwsync_io_t *io, build_info_t *out);
 
 // The build info block in the first bytes of an image (its first 1 KB, or less): false if none.
 bool gwsync_find_info(const uint8_t *head, size_t len, build_info_t *out);
+
+// Check whether an image is safe to flash onto a wyze_contact_v1 relay via /contact/flash.
+// Images without an OWSB block pass (SBL still checks the Cortex-M vector table); images with one must be
+// app "gateway" for board "Wyze Sense v1 contact" (or product "gateway-contact-v1" when board is empty).
+bool gwsync_check_contact_image(const uint8_t *head, size_t len, char *err, size_t cap);

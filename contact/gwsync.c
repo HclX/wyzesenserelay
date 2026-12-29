@@ -32,6 +32,23 @@ bool gwsync_find_info(const uint8_t *head, size_t len, build_info_t *out)
     return false;
 }
 
+bool gwsync_check_contact_image(const uint8_t *head, size_t len, char *err, size_t cap)
+{
+    build_info_t bi;
+    if (!gwsync_find_info(head, len, &bi)) {
+        return true;
+    }
+    bool board_ok = strcmp(bi.board, "Wyze Sense v1 contact") == 0 ||
+                    (!bi.board[0] && strcmp(bi.product, "gateway-contact-v1") == 0);
+    if (strcmp(bi.app, "gateway") == 0 && board_ok) {
+        return true;
+    }
+    snprintf(err, cap,
+             "refused: image is %s (%s / %s), not gateway for Wyze Sense v1 contact (pass force=1 to override)",
+             bi.product[0] ? bi.product : "unknown", bi.app[0] ? bi.app : "?", bi.board[0] ? bi.board : "?");
+    return false;
+}
+
 static void step(const gwsync_io_t *io, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
 static void step(const gwsync_io_t *io, const char *fmt, ...)

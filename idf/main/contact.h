@@ -33,13 +33,15 @@ void contact_uart_counts(uint32_t *tx, uint32_t *rx);
 bool contact_flash(const uint8_t *image, size_t len, const char *expect_mac, bool wipe_nv, char *msg, size_t cap);
 
 // Streaming variant of contact_flash() (4 KB page buffer, zero 120 KB heap allocation): begin, feed chunks, then end.
-bool contact_flash_begin(const char *expect_mac, bool wipe_nv, char *msg, size_t cap);
+bool contact_flash_begin(const char *expect_mac, bool wipe_nv, bool force, char *msg, size_t cap);
 bool contact_flash_write(const uint8_t *data, size_t len);
 bool contact_flash_end(bool rx_ok, char *msg, size_t cap);
 
 // At the start, before anything is relayed: the contact on the gateway image this firmware carries (#76,
 // esp32/contact/gwsync.c): asked for its image ID, reflashed if it runs another image. Takes the UART meanwhile.
 void contact_gwsync(void);
+// Read-only re-probe after a manual /contact/flash so /api/status reflects the new version/MAC without rebooting.
+void contact_gwsync_reprobe(void);
 bool contact_stock_gw_available(void);
 bool contact_stock_begin(char *msg, size_t cap);
 bool contact_stock_write(const uint8_t *data, size_t len);

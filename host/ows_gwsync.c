@@ -129,7 +129,7 @@ static bool read_image(void *ctx, uint32_t off, uint8_t *buf, size_t len)
 int main(int argc, char **argv)
 {
     const char *port = NULL, *ctl_path = NULL, *path = NULL;
-    bool skip = false, query = false;
+    bool skip = false, query = false, check_image = false;
     uint8_t transport = GWSYNC_VIA_AUTO;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--port") && i + 1 < argc) {
@@ -140,6 +140,8 @@ int main(int argc, char **argv)
             skip = true;
         } else if (!strcmp(argv[i], "--query")) {
             query = true;
+        } else if (!strcmp(argv[i], "--check-image")) {
+            check_image = true;
         } else if (!strcmp(argv[i], "--cjtag") && i + 1 < argc) {
             cjtag_mode = argv[++i];
         } else if (!strcmp(argv[i], "--transport") && i + 1 < argc) {
@@ -149,16 +151,35 @@ int main(int argc, char **argv)
             path = argv[i];
         }
     }
+    static uint8_t buf[SBL_APP_END + GWSYNC_PAGE31_CODE_LEN];
+    if (check_image) {
+        FILE *f = path ? fopen(path, "rb") : NULL;
+        image_len = f ? fread(buf, 1, sizeof buf, f) : 0;
+        if (f) {
+            fclose(f);
+        }
+        if (!image_len) {
+            fprintf(stderr, "usage: ows-gwsync --check-image IMAGE.bin\n");
+            return 2;
+        }
+        char err[160] = "";
+        if (!gwsync_check_contact_image(buf, image_len, err, sizeof err)) {
+            printf("refused: %s\n", err);
+            return 1;
+        }
+        printf("ok\n");
+        return 0;
+    }
     if (!port || (!query && (!ctl_path || !path))) {
         fprintf(stderr, "usage: ows-gwsync [--skip] --port PORT --ctl FIFO IMAGE.bin\n"
-                        "       ows-gwsync --query --port PORT\n");
+                        "       ows-gwsync --query --port PORT\n"
+                        "       ows-gwsync --check-image IMAGE.bin\n");
         return 2;
     }
     const char *gap = getenv("OWS_UART_GAP_MS");
     if (gap) {
         quiet_ms = (int)strtol(gap, NULL, 10);
     }
-    static uint8_t buf[SBL_APP_END + GWSYNC_PAGE31_CODE_LEN];
     if (!query) {
         FILE *f = fopen(path, "rb");
         image_len = f ? fread(buf, 1, sizeof buf, f) : 0;

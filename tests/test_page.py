@@ -278,22 +278,56 @@ def test_setup_sends_the_form(open_page):
         form = dict(urllib.parse.parse_qsl(body.decode(), keep_blank_values=True))
         assert path == '/setup' and form['url'] == 'ws://other.example:9000/ws/bridge' and form['token'] == 'a&b=c%'
         assert form['ssid'] == 'test-net' and form['role'] == '0' and form['gw_fw'] == 'ows'
+        assert 'token_clear' not in form and 'admin_pass_clear' not in form
+    page.check('input[name=token_clear]')
+    page.check('input[name=admin_pass_clear]')
+    with page.expect_response('**/setup'):
+        page.click('#setupform button')
+    path, body = relay.posts.pop()
+    form = dict(urllib.parse.parse_qsl(body.decode(), keep_blank_values=True))
+    assert path == '/setup' and form['token_clear'] == '1' and form['admin_pass_clear'] == '1'
     expect(page.locator('#setupmsg')).to_have_text('done <b>it</b>')
 
 
 def test_radio_upload(open_page, tmp_path):
     image = tmp_path / 'app.bin'
-    block = b'OWSB\x01\0\0\0' + bytes(range(8)) + b'contact-v1'.ljust(48, b'\0') + b'gateway'.ljust(12, b'\0')
+    block = (
+        b'OWSB\x01\0\0\0'
+        + bytes(range(8))
+        + b'gateway-contact-v1'.ljust(24, b'\0')
+        + b'Wyze Sense v1 contact'.ljust(24, b'\0')
+        + b'gateway'.ljust(12, b'\0')
+    )
     image.write_bytes(b'\xff' * 64 + block + b'v9.9'.ljust(40, b'\0') + b'\xff' * 12)
     page, relay = open_page(RELAY)
     page.click('nav button[data-tab=update]')
     page.set_input_files('#gwfile', image)
     expect(page.locator('#cgwver')).to_have_text('v9.9 · 00010203')
-    assert text(page, '#cgwapp') == 'gateway · contact-v1'
+    assert text(page, '#cgwapp') == 'gateway · gateway-contact-v1 (Wyze Sense v1 contact)'
+    assert not page.locator('#gwgo').is_disabled()
     page.click('#gwgo')
     expect(page.locator('#cgwmsg')).to_have_text('done <b>it</b>')
-    path, body = relay.posts[0]
+    path, body = relay.posts.pop(0)
     assert path == '/contact/flash?keep=1' and b'name="image"' in body and image.read_bytes() in body
+
+    dongle = tmp_path / 'dongle.bin'
+    dblock = (
+        b'OWSB\x01\0\0\0'
+        + bytes(range(8))
+        + b'gateway-dongle'.ljust(24, b'\0')
+        + b'Wyze Sense dongle'.ljust(24, b'\0')
+        + b'gateway'.ljust(12, b'\0')
+    )
+    dongle.write_bytes(b'\xff' * 64 + dblock + b'v9.9'.ljust(40, b'\0') + b'\xff' * 12)
+    page.set_input_files('#gwfile', dongle)
+    expect(page.locator('#cgwmsg')).to_contain_text('Board/app mismatch')
+    assert page.locator('#gwgo').is_disabled() and page.locator('#gwforcewrap').is_visible()
+    page.check('#gwforce')
+    assert not page.locator('#gwgo').is_disabled()
+    page.click('#gwgo')
+    expect(page.locator('#cgwmsg')).to_have_text('done <b>it</b>')
+    path, _ = relay.posts.pop(0)
+    assert path == '/contact/flash?keep=1&force=1'
 
 
 def test_station_states(open_page):
