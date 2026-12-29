@@ -612,52 +612,72 @@ static void cj_delay(void *ctx, uint32_t us)
     }
 }
 
+// A session on the debug port: the lines set up, the chip connected. One at a time: the web server's task, and the
+// gateway check while the web server refuses (refused_busy).
+static cjtag_t cj;
+
+// halt: the CPU stopped, for reading and writing flash; false: left running. The chip may need a few tries, wait_ms
+// apart. False: not wired or no answer (cj.error), the lines free again.
+static bool cj_session_begin(bool halt, int tries, uint32_t wait_ms)
+{
+    static cj_pins_t pins;
+    static const cjtag_io_t io = {cj_set_pins, cj_set_tms_dir, cj_get_tms, cj_delay, &pins};
+    pins = (cj_pins_t){OWS_PIN_CONTACT_TCK, OWS_PIN_CONTACT_TMS};
+    cjtag_init(&cj, &io);
+    if (pins.tck < 0 || pins.tms < 0) {
+        snprintf(cj.error, sizeof cj.error, "no debug port wired (M, C)");
+        return false;
+    }
+    gpio_reset_pin(pins.tck);
+    gpio_set_direction(pins.tck, GPIO_MODE_OUTPUT);
+    gpio_set_level(pins.tck, 1);
+    gpio_reset_pin(pins.tms);
+    gpio_set_pull_mode(pins.tms, GPIO_PULLUP_ONLY);
+    gpio_set_direction(pins.tms, GPIO_MODE_INPUT_OUTPUT);
+    gpio_set_level(pins.tms, 1);
+    for (int i = 0; i < tries; i++) {
+        cjtag_init(&cj, &io);
+        if (cjtag_connect(&cj, halt)) {
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(wait_ms));
+    }
+    line_free(pins.tck);
+    line_free(pins.tms);
+    return false;
+}
+
+// halted: as in begin. A halted CPU is started again (VECTRESET, the CPU only)
+static void cj_session_end(bool halted)
+{
+    if (halted) {
+        cjtag_release_and_reset(&cj);
+    } else {
+        cjtag_release_running(&cj);
+    }
+    line_free(OWS_PIN_CONTACT_TCK);
+    line_free(OWS_PIN_CONTACT_TMS);
+}
+
 // The carried image's pages 0-29 through the debug port: pages already equal skipped, the CCFG's factory MAC checked
 // first (cjtag_flash_page refuses pages 30 and 31 and verifies each page), then a restart into the new firmware.
 // Returns the pages written, or -1 (err says why: not wired, not answering, no MAC, a write failed).
 static int cjtag_flash_now(uint32_t image_len, char *mac, char *err, size_t cap)
 {
-    static cjtag_t cj;
     static uint8_t want[CJTAG_PAGE];
-    const int tck = OWS_PIN_CONTACT_TCK, tms = OWS_PIN_CONTACT_TMS;
-    if (tck < 0 || tms < 0) {
-        snprintf(err, cap, "no debug port wired (M, C)");
+    if (!cj_session_begin(true, 3, 50)) {
+        snprintf(err, cap, "%s", cj.error);
         return -1;
     }
-    cj_pins_t pins = {tck, tms};
-    gpio_reset_pin(tck);
-    gpio_set_direction(tck, GPIO_MODE_OUTPUT);
-    gpio_set_level(tck, 1);
-    gpio_reset_pin(tms);
-    gpio_set_pull_mode(tms, GPIO_PULLUP_ONLY);
-    gpio_set_direction(tms, GPIO_MODE_INPUT_OUTPUT);
-    gpio_set_level(tms, 1);
-    cjtag_io_t io = {cj_set_pins, cj_set_tms_dir, cj_get_tms, cj_delay, &pins};
-    bool connected = false;
-    for (int i = 0; i < 3 && !connected; i++) {
-        cjtag_init(&cj, &io);
-        connected = cjtag_connect(&cj, true);
-        if (!connected) {
-            vTaskDelay(pdMS_TO_TICKS(50));
-        }
-    }
-    int written = -1;
-    if (!connected) {
-        snprintf(err, cap, "%s", cj.error);
-        goto out;
-    }
     memcpy(mac, cj.mac, 9);
-    written = cjtag_write_image(&cj, gw_image, NULL, image_len, want);
+    int written = cjtag_write_image(&cj, gw_image, NULL, image_len, want);
     if (written < 0) {
         snprintf(err, cap, "%s", cj.error);
     } else if (written > 0) {
         ESP_LOGI("contact", "debug port: pages written: %s", cj.written_pages);
         snprintf(err, cap, "pages %s", cj.written_pages);  // the caller logs it (gwsync step)
     }
-    cjtag_release_and_reset(&cj);
-out:
-    line_free(tck);
-    line_free(tms);
+    cj_session_end(true);
     if (written > 0) {
         contact_reset();  // a clean start of the new firmware (VECTRESET restarts the CPU only)
     }
@@ -668,42 +688,16 @@ out:
 // checked first and the page verified; the contact is left halted-and-released (VECTRESET), not restarted.
 int contact_cjtag_page(uint32_t page, const uint8_t *data, char *mac, char *err, size_t cap)
 {
-    static cjtag_t cj;
-    const int tck = OWS_PIN_CONTACT_TCK, tms = OWS_PIN_CONTACT_TMS;
-    if (tck < 0 || tms < 0) {
-        snprintf(err, cap, "no debug port wired (M, C)");
+    if (!cj_session_begin(true, 3, 50)) {
+        snprintf(err, cap, "%s", cj.error);
         return -1;
     }
-    cj_pins_t pins = {tck, tms};
-    gpio_reset_pin(tck);
-    gpio_set_direction(tck, GPIO_MODE_OUTPUT);
-    gpio_set_level(tck, 1);
-    gpio_reset_pin(tms);
-    gpio_set_pull_mode(tms, GPIO_PULLUP_ONLY);
-    gpio_set_direction(tms, GPIO_MODE_INPUT_OUTPUT);
-    gpio_set_level(tms, 1);
-    cjtag_io_t io = {cj_set_pins, cj_set_tms_dir, cj_get_tms, cj_delay, &pins};
-    bool connected = false;
-    for (int i = 0; i < 3 && !connected; i++) {
-        cjtag_init(&cj, &io);
-        connected = cjtag_connect(&cj, true);
-        if (!connected) {
-            vTaskDelay(pdMS_TO_TICKS(50));
-        }
-    }
-    int r = -1;
-    if (connected) {
-        memcpy(mac, cj.mac, 9);
-        r = cjtag_flash_page(&cj, page, data, true) ? 1 : -1;
-        if (r < 0) {
-            snprintf(err, cap, "%s", cj.error);
-        }
-        cjtag_release_and_reset(&cj);
-    } else {
+    memcpy(mac, cj.mac, 9);
+    int r = cjtag_flash_page(&cj, page, data, true) ? 1 : -1;
+    if (r < 0) {
         snprintf(err, cap, "%s", cj.error);
     }
-    line_free(tck);
-    line_free(tms);
+    cj_session_end(true);
     return r;
 }
 
@@ -712,57 +706,31 @@ int contact_cjtag_page(uint32_t page, const uint8_t *data, char *mac, char *err,
 // restarts after a write. 1 written, 0 already so / read, -1 refused or failed (err).
 int contact_vddr(int on, const char *want_mac, int *state, char *mac, char *err, size_t cap)
 {
-    static cjtag_t cj;
     static uint8_t buf[CJTAG_PAGE];
-    const int tck = OWS_PIN_CONTACT_TCK, tms = OWS_PIN_CONTACT_TMS;
     *state = -1;
-    if (tck < 0 || tms < 0) {
-        snprintf(err, cap, "no debug port wired (M, C)");
+    if (!cj_session_begin(true, 3, 50)) {
+        snprintf(err, cap, "%s", cj.error);
         return -1;
     }
-    cj_pins_t pins = {tck, tms};
-    gpio_reset_pin(tck);
-    gpio_set_direction(tck, GPIO_MODE_OUTPUT);
-    gpio_set_level(tck, 1);
-    gpio_reset_pin(tms);
-    gpio_set_pull_mode(tms, GPIO_PULLUP_ONLY);
-    gpio_set_direction(tms, GPIO_MODE_INPUT_OUTPUT);
-    gpio_set_level(tms, 1);
-    cjtag_io_t io = {cj_set_pins, cj_set_tms_dir, cj_get_tms, cj_delay, &pins};
-    bool connected = false;
-    for (int i = 0; i < 3 && !connected; i++) {
-        cjtag_init(&cj, &io);
-        connected = cjtag_connect(&cj, true);
-        if (!connected) {
-            vTaskDelay(pdMS_TO_TICKS(50));
-        }
-    }
     int r = -1;
-    if (!connected) {
-        snprintf(err, cap, "%s", cj.error);
+    memcpy(mac, cj.mac, 9);
+    if (on >= 0 && (!want_mac || strcmp(want_mac, cj.mac) != 0)) {
+        snprintf(err, cap, "the contact is %s, not %s: not written", cj.mac, want_mac ? want_mac : "(none)");
     } else {
-        memcpy(mac, cj.mac, 9);
-        if (on >= 0 && (!want_mac || strcmp(want_mac, cj.mac) != 0)) {
-            snprintf(err, cap, "the contact is %s, not %s: not written", cj.mac, want_mac ? want_mac : "(none)");
-        } else {
-            r = on >= 0 ? cjtag_set_vddr_boost(&cj, on != 0, buf) : 0;
-            if (r < 0) {
-                snprintf(err, cap, "%s", cj.error);
-            }
-            uint8_t cc[16];
-            if (cjtag_mem_read_block(&cj, CJTAG_CCFG_ADDR, cc, sizeof cc)) {
-                uint32_t mc1 = (uint32_t)cc[4] | (uint32_t)cc[5] << 8 | (uint32_t)cc[6] << 16 | (uint32_t)cc[7] << 24;
-                uint32_t mc =
-                    (uint32_t)cc[12] | (uint32_t)cc[13] << 8 | (uint32_t)cc[14] << 16 | (uint32_t)cc[15] << 24;
-                bool b_on = ((mc1 >> 20) & 0xF) == 0xC && !(mc & 0x02000000u);
-                bool b_off = ((mc1 >> 20) & 0xF) == 0x8 && (mc & 0x02000000u);
-                *state = b_on ? 1 : b_off ? 0 : -1;
-            }
+        r = on >= 0 ? cjtag_set_vddr_boost(&cj, on != 0, buf) : 0;
+        if (r < 0) {
+            snprintf(err, cap, "%s", cj.error);
         }
-        cjtag_release_and_reset(&cj);
+        uint8_t cc[16];
+        if (cjtag_mem_read_block(&cj, CJTAG_CCFG_ADDR, cc, sizeof cc)) {
+            uint32_t mc1 = (uint32_t)cc[4] | (uint32_t)cc[5] << 8 | (uint32_t)cc[6] << 16 | (uint32_t)cc[7] << 24;
+            uint32_t mc = (uint32_t)cc[12] | (uint32_t)cc[13] << 8 | (uint32_t)cc[14] << 16 | (uint32_t)cc[15] << 24;
+            bool b_on = ((mc1 >> 20) & 0xF) == 0xC && !(mc & 0x02000000u);
+            bool b_off = ((mc1 >> 20) & 0xF) == 0x8 && (mc & 0x02000000u);
+            *state = b_on ? 1 : b_off ? 0 : -1;
+        }
     }
-    line_free(tck);
-    line_free(tms);
+    cj_session_end(true);
     if (r > 0) {
         contact_reset();  // the new CCFG takes effect at a start
     }
@@ -773,39 +741,17 @@ int contact_vddr(int on, const char *want_mac, int *state, char *mac, char *err,
 // receiving the page as it was. 1/0/-1 as cjtag_write_page31_code (a read: 1).
 int contact_page31(int op, const uint8_t *code, uint8_t *page, char *err, size_t cap)
 {
-    static cjtag_t cj;
     static uint8_t buf[CJTAG_PAGE];
-    const int tck = OWS_PIN_CONTACT_TCK, tms = OWS_PIN_CONTACT_TMS;
-    cj_pins_t pins = {tck, tms};
-    gpio_reset_pin(tck);
-    gpio_set_direction(tck, GPIO_MODE_OUTPUT);
-    gpio_set_level(tck, 1);
-    gpio_reset_pin(tms);
-    gpio_set_pull_mode(tms, GPIO_PULLUP_ONLY);
-    gpio_set_direction(tms, GPIO_MODE_INPUT_OUTPUT);
-    gpio_set_level(tms, 1);
-    cjtag_io_t io = {cj_set_pins, cj_set_tms_dir, cj_get_tms, cj_delay, &pins};
-    bool connected = false;
-    for (int i = 0; i < 8 && !connected; i++) {
-        cjtag_init(&cj, &io);
-        connected = cjtag_connect(&cj, true);
-        if (!connected) {
-            vTaskDelay(pdMS_TO_TICKS(50));
-        }
-    }
-    int r = -1;
-    if (!connected) {
+    if (!cj_session_begin(true, 8, 50)) {
         snprintf(err, cap, "%s", cj.error);
-    } else {
-        r = op == 0 ? (cjtag_dump_page(&cj, CJTAG_CCFG_PAGE_IDX, page) ? 1 : -1)
-                    : cjtag_write_page31_code(&cj, code, buf, page);
-        if (r < 0) {
-            snprintf(err, cap, "%s", cj.error);
-        }
-        cjtag_release_and_reset(&cj);
+        return -1;
     }
-    line_free(tck);
-    line_free(tms);
+    int r = op == 0 ? (cjtag_dump_page(&cj, CJTAG_CCFG_PAGE_IDX, page) ? 1 : -1)
+                    : cjtag_write_page31_code(&cj, code, buf, page);
+    if (r < 0) {
+        snprintf(err, cap, "%s", cj.error);
+    }
+    cj_session_end(true);
     return r;
 }
 
@@ -814,10 +760,8 @@ int contact_page31(int op, const uint8_t *code, uint8_t *page, char *err, size_t
 size_t contact_sample(uint32_t wait_ms, int n, uint32_t gap_ms, uint32_t addr, uint32_t len, bool restart_first,
                       char *out, size_t cap)
 {
-    static cjtag_t cj;
     static uint8_t mem[512];
     size_t k = 0;
-    const int tck = OWS_PIN_CONTACT_TCK, tms = OWS_PIN_CONTACT_TMS;
     if (!contact_uart_take(2000)) {
         return (size_t)snprintf(out, cap, "busy\n");
     }
@@ -825,24 +769,7 @@ size_t contact_sample(uint32_t wait_ms, int n, uint32_t gap_ms, uint32_t addr, u
         restart(false);
     }
     vTaskDelay(pdMS_TO_TICKS(wait_ms));
-    cj_pins_t pins = {tck, tms};
-    gpio_reset_pin(tck);
-    gpio_set_direction(tck, GPIO_MODE_OUTPUT);
-    gpio_set_level(tck, 1);
-    gpio_reset_pin(tms);
-    gpio_set_pull_mode(tms, GPIO_PULLUP_ONLY);
-    gpio_set_direction(tms, GPIO_MODE_INPUT_OUTPUT);
-    gpio_set_level(tms, 1);
-    cjtag_io_t io = {cj_set_pins, cj_set_tms_dir, cj_get_tms, cj_delay, &pins};
-    bool connected = false;
-    for (int i = 0; i < 5 && !connected; i++) {
-        cjtag_init(&cj, &io);
-        connected = cjtag_connect(&cj, false);
-        if (!connected) {
-            vTaskDelay(pdMS_TO_TICKS(20));
-        }
-    }
-    if (!connected) {
+    if (!cj_session_begin(false, 5, 20)) {
         k += (size_t)snprintf(out + k, cap - k, "no connect: %s\n", cj.error);
     } else {
         for (int i = 0; i < n && k < cap - 200; i++) {
@@ -874,10 +801,8 @@ size_t contact_sample(uint32_t wait_ms, int n, uint32_t gap_ms, uint32_t addr, u
         } else if (len) {
             k += (size_t)snprintf(out + k, cap - k, "memory read failed: %s\n", cj.error);
         }
-        cjtag_release_running(&cj);
+        cj_session_end(false);
     }
-    line_free(tck);
-    line_free(tms);
     contact_uart_give();
     return k;
 }
