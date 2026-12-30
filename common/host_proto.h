@@ -53,6 +53,7 @@ enum {
     OWS_SUB_ENTER_SBL = 0x05,   // ["OSBL"] -> [0x05, status] (direct-UART gateways only; 0xE0 on dongle)
     OWS_SUB_NV_IMPORT = 0x06,   // [OWS_NV_*, ...] -> [0x06, OWS_NV_*, status, ...]
     OWS_SUB_NET_KEY = 0x07,     // [] or [key(16)] -> [0x07, has_key(1)]: the secured link's network key, RAM only
+    OWS_SUB_HOST_STATS = 0x08,  // [] -> [0x08, lost_be32(4), waiting(1)]: alarms the host never ACKed / not yet (#201)
     OWS_SUB_OTA_OFFER = 0x10,   // [mac(8), offer(24)[, caps(1)]] -> [0x10, status]
     OWS_SUB_OTA_NEED = 0x11,    // gw -> host: [0x11, mac(8), slot(1), off_be32(4), len(1)] (15 B)
     OWS_SUB_OTA_DATA = 0x12,    // host -> gw: [0x12, off_be32(4), data(<=32)] (<= 37 B, ACK only)
@@ -69,6 +70,7 @@ enum {
     OWS_SUB_SENSOR_CMD = 0x28,       // host -> gw: [0x28, mac(8), seq, op, flags, len, data(len)] -> [0x28, status]
     OWS_SUB_SENSOR_CMD_RSP = 0x29,   // gw -> host: [0x29, time_be64(8), mac(8), seq, op, status, len, data(len), rssi]
     OWS_SUB_PROVISION_KEY = 0x2A,    // host -> gw: [0x2A, mac(8)] -> [0x2A, status]: queue SL_KEY for plaintext sensor
+    OWS_SUB_COREDUMP = 0x2B,         // host -> gw: [0x2B, op(0=INFO,1=READ,2=CLEAR), ...] -> flash coredump (<= 55 B)
 };
 
 enum {
