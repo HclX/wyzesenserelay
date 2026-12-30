@@ -17,7 +17,7 @@ import sys
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-PINNED = 'aee336affa1e81b6512039fe04d6de75fc90f5c8'
+PINNED = '2828682f2ba76eeaf718e441e74c57a94aaf6eec'
 RAW = 'https://raw.githubusercontent.com/HclX/openwyzesense'
 
 SAME = {  # here: there
