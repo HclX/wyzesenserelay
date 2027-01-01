@@ -55,6 +55,20 @@ tools/pio.sh run
 - **Proprietary firmware never goes into this public repository or any app image:** no stock firmware in any app image,
   repository file, CI artifact, or release bundle. Only the known SHA-256 constant lives in `contact/stock_image.h`.
 - **GitHub:** `gh` only on HclX repositories the user names. Branch per issue with a PR; push only when asked.
+- **Lint & release gotchas:** `tools/lint.sh --fix` skips untracked files — `git add` new files first. Note newer local
+  `clang-format` versions can differ from CI's older version. Keep `pyproject.toml`/`uv.lock` versions synced with
+  release tags.
+
+## Hardware & Relay Gotchas
+
+- **mDNS outbound limitation:** ESP32 relays advertise `.local`, **but cannot resolve `.local` outbound** — always
+  configure relay WebSocket `url` with the server's numeric IP (`ws://<host-ip>:8080/ws/bridge`).
+- **Classic ESP32 (LOLIN32):** Uses `build-esp32/ows_relay.bin` (not ESP32-S3 `build/ows_relay.bin`); tight DRAM
+  (~170 KB free) without PSRAM.
+- **`skip_gwsync`:** `POST /contact/flash?keep=1` persists `skip_gwsync=1` so the relay won't overwrite custom CC1310
+  firmware on reboot; clear with `POST /contact/gwsync?skip=0`.
+- **Sensor power during tests:** Never power a CC1310 sensor from an ESP32 GPIO pin for real-voltage tests (~25–35 Ω
+  resistance causes 0.7–1.0 V TX sag); use the `3V3` rail + 100 µF cap.
 
 ## Stock gateway firmware on a contact board
 
